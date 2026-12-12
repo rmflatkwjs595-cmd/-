@@ -6,6 +6,7 @@
     python3 build_db.py                 # 전체 수집(약 160종목 + 전 종목 마스터)
     python3 build_db.py --limit 20      # 소량 테스트
     python3 build_db.py --rebuild-only  # 네트워크 없이 DB의 원자료로 재분석
+    python3 build_db.py --rebuild-only --reseed-sim  # + 과거 시뮬 추천을 지금 로직으로 재현
 
 수집 항목
   · 시장: 코스피/코스닥 지수, 원·달러 환율, 지수 일봉
@@ -964,7 +965,7 @@ def record_recommendations(conn, trade_date=None, log=print):
                       int(a.get("price") or 0), int(sc.get("buy_lo") or 0),
                       int(sc.get("buy_hi") or 0), int(sc["target1"]), int(sc["stop"]),
                       int(score or a.get("score") or 0),
-                      (a.get("mlp") or {}).get("prob_up5"), note, "live", now, now))
+                      (a.get("mlp") or {}).get("prob_up5"), "live", note, now, now))
     n = 0
     for p in picks:
         cur.execute(
@@ -977,6 +978,29 @@ def record_recommendations(conn, trade_date=None, log=print):
     if log:
         log("    추천 이력 기록: 기준일 %s · Top Pick %d종목(신규 %d)" % (
             trade_date, len(picks), n))
+    return n
+
+
+def repair_source_review_note(conn, log=print):
+    """예전 기록 버그로 source·review_note가 뒤바뀐 행을 바로잡는다.
+
+    (rec_date, code, ..., status, source, review_note, created_at, updated_at)에
+    값이 (note, "live") 순서로 들어가 source에 복기 문장, review_note에 'live'가
+    저장된 행이 대상이다. 정상 행은 건드리지 않으므로 여러 번 실행해도 안전하다.
+    """
+    cur = conn.cursor()
+    try:
+        n = cur.execute("SELECT COUNT(*) FROM recommendation_history "
+                        "WHERE review_note='live' AND source<>'live'").fetchone()[0]
+    except sqlite3.Error:
+        return 0
+    if not n:
+        return 0
+    cur.execute("UPDATE recommendation_history SET source='live', review_note=source "
+                "WHERE review_note='live' AND source<>'live'")
+    conn.commit()
+    if log:
+        log("    추천 이력 컬럼 순서 정정: %d건(source·review_note 복원)" % n)
     return n
 
 
@@ -1227,6 +1251,8 @@ def main():
     ap.add_argument("--codes", default="")
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--rebuild-only", action="store_true")
+    ap.add_argument("--reseed-sim", action="store_true",
+                    help="과거 시뮬 추천(source='sim')을 지금 로직으로 다시 계산해 교체")
     args = ap.parse_args()
 
     conn = db()
@@ -1239,7 +1265,13 @@ def main():
         if excl:
             purge_excluded(conn, excl)
         print("[추천 이력] 과거 pending 채점 · 시뮬 시드 · 복기가중 재학습")
+        repair_source_review_note(conn)
         evaluate_recommendations(conn)
+        if args.reseed_sim:
+            n = conn.execute("DELETE FROM recommendation_history "
+                             "WHERE source='sim'").rowcount
+            conn.commit()
+            print("    기존 시뮬 추천 %d건 삭제 → 새 로직으로 재현" % max(0, n or 0))
         seed_simulated_recommendations(conn)
         evaluate_recommendations(conn)
         build_pattern_pool(conn)
@@ -1341,6 +1373,7 @@ def main():
     save_market(conn, market)
 
     print("[4.5/6] 추천 이력 채점 · 과거 시뮬 시드 · 패턴 풀 · 신경망 학습(복기가중) · 재계산")
+    repair_source_review_note(conn)           # 예전 컬럼 순서 버그로 뒤바뀜 행 정정
     evaluate_recommendations(conn)            # 지난 추천을 실제 일봉으로 먼저 채점
     seed_simulated_recommendations(conn)      # 처음 한 번만 — 과거 일봉 재현 기록
     evaluate_recommendations(conn)            # 시뮬 기록도 바로 채점
