@@ -1,0 +1,1415 @@
+# -*- coding: utf-8 -*-
+"""AI 주식 애널리스트 - 배치 수집기.
+
+네이버 증권의 실제 공개 API에서 코스피·코스닥 데이터를 모아 analyst.db 를 만든다.
+
+    python3 build_db.py                 # 전체 수집(약 160종목 + 전 종목 마스터)
+    python3 build_db.py --limit 20      # 소량 테스트
+    python3 build_db.py --rebuild-only  # 네트워크 없이 DB의 원자료로 재분석
+
+수집 항목
+  · 시장: 코스피/코스닥 지수, 원·달러 환율, 지수 일봉
+  · 글로벌: 나스닥·S&P500·다우·필라델피아 반도체, 전일 투자자별 순매수
+  · 업종: 네이버 업종 분류 79개 + 종목별 industryCode
+  · 종목: 시가총액 상위 일반 종목(ETF·ETN·스팩·우선주·리츠 제외)
+  · 관리종목·거래정지·경보: 네이버 '관리종목' 목록 + '관리 · 거래정지 · 경보' API
+    → all_stocks 마스터에 표시하고 스캔·추천·섹터·시나리오에서 전부 제외
+  · all_stocks: 코스피·코스닥 전체 일반 종목(코드·종목명·시장·관리/정지 여부·초성)
+  · 일봉 500일 · 주봉 260주 · 월봉 240월(최대 120개월) (fchart), 투자지표(integration), 연간 재무(finance/annual)
+  · 년봉은 받은 월봉을 연도별로 집계(첫 월 시가·최고·최저·마지막 월 종가·거래량 합)
+  · 수급 20거래일(/trend), 뉴스(/news/stock), 공시(/disclosure), 리포트(integration)
+  · 산출: 종목 리포트 + 섹터 강세/약세 전망 + 5구간 장중 시나리오(meta)
+  · 추천 이력: 그날 Top Pick을 recommendation_history에 'pending'으로 기록하고,
+    이후 실제 일봉으로 목표가 도달(hit_target)·손절가 이탈(hit_stop)·
+    20거래일 만료(expired)를 자동 채점해 복기 코멘트를 남긴다.
+    확정된 실전 사례는 ml_model 학습에서 3배 가중치로 다시 학습된다(오답 복기).
+"""
+
+import argparse
+import html
+import json
+import os
+import re
+import sqlite3
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+import requests
+
+import analyst
+import ml_model
+import sectors
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+DATA_DIR = os.environ.get("DATA_DIR") or HERE
+DB_PATH = os.path.join(DATA_DIR, "analyst.db")
+
+UA = ("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
+      "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1")
+HEADERS = {"User-Agent": UA, "Accept-Language": "ko-KR,ko;q=0.9",
+           "Referer": "https://m.stock.naver.com/"}
+
+BASE = "https://m.stock.naver.com"
+MARKET_VALUE_API = BASE + "/api/stocks/marketValue/{market}?page={page}&pageSize=100"
+# 관리종목 목록(네이버 증권 모바일과 같은 목록)
+MANAGEMENT_API = BASE + "/api/stocks/management/{market}?page={page}&pageSize=100"
+# 관리·거래정지·경보 목록(네이버 증권 PC '관리 · 거래정지 · 경보' 화면이 쓰는 API)
+ALERT_API = ("https://stock.naver.com/api/domestic/market/stock/default"
+             "?tradeType=KRX&marketType=ALL&orderType=marketAlertType"
+             "&startIdx={start}&pageSize=100&alertType={alert}")
+ALERT_HEADERS = {
+    "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                   "(KHTML, like Gecko) Chrome/120.0 Safari/537.36"),
+    "Accept": "application/json",
+    "Accept-Language": "ko-KR,ko;q=0.9",
+    "Referer": "https://stock.naver.com/market/stock/kr/management/investmentAlert",
+}
+# alertType 01=관리종목, 02=투자경고 로 확인. 나머지 코드는 '시장경보'로 묶는다.
+ALERT_KINDS = (("01", "관리종목"), ("02", "투자경고"),
+               ("03", "시장경보"), ("04", "시장경보"), ("05", "시장경보"))
+INDEX_API = BASE + "/api/index/{code}/basic"
+STOCK_BASIC = BASE + "/api/stock/{code}/basic"
+INTEGRATION = BASE + "/api/stock/{code}/integration"
+FINANCE = BASE + "/api/stock/{code}/finance/annual"
+TREND = BASE + "/api/stock/{code}/trend?pageSize=20"
+NEWS = BASE + "/api/news/stock/{code}?pageSize=15&page=1"
+DISCLOSURE = BASE + "/api/stock/{code}/disclosure"
+FCHART = ("https://fchart.stock.naver.com/sise.nhn?symbol={code}"
+          "&timeframe={tf}&count={count}&requestType=0")
+FX_API = (BASE + "/front-api/marketIndex/productDetail"
+          "?category=exchange&reutersCode=FX_USDKRW")
+AC_API = BASE + "/front-api/search/autoComplete?query={q}&target=stock"
+
+KOSPI_TOP = 100
+KOSDAQ_TOP = 60
+
+PREF_TAIL = ("우", "우B", "우C", "1우", "2우", "3우", "B", "C")
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
+CREATE TABLE IF NOT EXISTS stocks (
+    code TEXT PRIMARY KEY, name TEXT NOT NULL, market TEXT, price INTEGER,
+    change_pct REAL, volume INTEGER, trading_value INTEGER, market_value INTEGER,
+    trade_date TEXT, industry_no TEXT, industry_name TEXT
+);
+CREATE TABLE IF NOT EXISTS bars (
+    code TEXT NOT NULL, date TEXT NOT NULL,
+    open INTEGER, high INTEGER, low INTEGER, close INTEGER, volume INTEGER,
+    PRIMARY KEY (code, date)
+);
+CREATE TABLE IF NOT EXISTS candles_tf (
+    code TEXT NOT NULL, tf TEXT NOT NULL, date TEXT NOT NULL,
+    open INTEGER, high INTEGER, low INTEGER, close INTEGER, volume INTEGER,
+    PRIMARY KEY (code, tf, date)
+);
+CREATE TABLE IF NOT EXISTS metrics (code TEXT PRIMARY KEY, json TEXT);
+CREATE TABLE IF NOT EXISTS fundamentals (code TEXT PRIMARY KEY, json TEXT);
+CREATE TABLE IF NOT EXISTS flows (
+    code TEXT NOT NULL, date TEXT NOT NULL, frgn INTEGER, organ INTEGER,
+    indiv INTEGER, foreign_rate REAL, close INTEGER, volume INTEGER,
+    PRIMARY KEY (code, date)
+);
+CREATE TABLE IF NOT EXISTS news (
+    code TEXT NOT NULL, dt TEXT NOT NULL, title TEXT, office TEXT, url TEXT,
+    PRIMARY KEY (code, dt, title)
+);
+CREATE TABLE IF NOT EXISTS disclosures (
+    code TEXT NOT NULL, dt TEXT NOT NULL, title TEXT, author TEXT,
+    PRIMARY KEY (code, dt, title)
+);
+CREATE TABLE IF NOT EXISTS research (
+    code TEXT NOT NULL, dt TEXT NOT NULL, title TEXT, broker TEXT,
+    PRIMARY KEY (code, dt, title)
+);
+CREATE TABLE IF NOT EXISTS analysis (
+    code TEXT PRIMARY KEY, trade_date TEXT, score INTEGER, json TEXT
+);
+CREATE TABLE IF NOT EXISTS index_bars (
+    code TEXT NOT NULL, date TEXT NOT NULL,
+    open REAL, high REAL, low REAL, close REAL, volume INTEGER,
+    PRIMARY KEY (code, date)
+);
+CREATE TABLE IF NOT EXISTS universe (
+    code TEXT PRIMARY KEY, name TEXT, market TEXT, rank INTEGER
+);
+CREATE TABLE IF NOT EXISTS all_stocks (
+    code TEXT PRIMARY KEY, name TEXT NOT NULL, market TEXT,
+    is_managed INTEGER DEFAULT 0, is_suspended INTEGER DEFAULT 0,
+    excluded INTEGER DEFAULT 0, status TEXT, choseong TEXT,
+    price INTEGER, change_pct REAL, market_value INTEGER, updated_at TEXT
+);
+CREATE TABLE IF NOT EXISTS pattern_pool (
+    code TEXT NOT NULL, date TEXT NOT NULL,
+    r5 REAL, r10 REAL, r20 REAL, volr REAL,
+    vec BLOB, fwd BLOB, hit8 INTEGER, hit10 INTEGER, stop5 INTEGER,
+    PRIMARY KEY (code, date)
+);
+CREATE INDEX IF NOT EXISTS idx_pool_r20 ON pattern_pool(r20);
+CREATE INDEX IF NOT EXISTS idx_all_stocks_name ON all_stocks(name);
+CREATE INDEX IF NOT EXISTS idx_all_stocks_choseong ON all_stocks(choseong);
+CREATE TABLE IF NOT EXISTS sector_members (
+    sector_no TEXT NOT NULL, sector_name TEXT, code TEXT NOT NULL,
+    PRIMARY KEY (sector_no, code)
+);
+-- 실전 추천 이력 · 목표가/손절가 도달 자동 채점(복기) 기록
+CREATE TABLE IF NOT EXISTS recommendation_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    rec_date TEXT NOT NULL, code TEXT NOT NULL, name TEXT,
+    rec_price INTEGER, buy_low INTEGER, buy_high INTEGER,
+    target_price INTEGER, stop_price INTEGER,
+    score INTEGER, mlp_prob INTEGER,
+    status TEXT NOT NULL DEFAULT 'pending',
+    resolved_date TEXT, hold_days INTEGER,
+    max_ret REAL, min_ret REAL, final_ret REAL, vol_ratio REAL, flip_day INTEGER,
+    review_note TEXT,
+    source TEXT NOT NULL DEFAULT 'live',
+    created_at TEXT, updated_at TEXT,
+    UNIQUE (rec_date, code)
+);
+CREATE INDEX IF NOT EXISTS idx_rec_status ON recommendation_history(status);
+CREATE INDEX IF NOT EXISTS idx_rec_date ON recommendation_history(rec_date);
+CREATE INDEX IF NOT EXISTS idx_bars_code ON bars(code, date);
+CREATE INDEX IF NOT EXISTS idx_tf_code ON candles_tf(tf, code, date);
+CREATE INDEX IF NOT EXISTS idx_analysis_score ON analysis(score DESC);
+CREATE INDEX IF NOT EXISTS idx_flows_code ON flows(code, date);
+"""
+
+# ------------------------------------------------------ 추천 이력 · 자동 채점
+REC_TOP = 15          # 그날 기록하는 Top Pick 수
+REC_MAX = 20          # 65점 이상이면 최대 이만큼까지 기록
+REC_MIN_SCORE = 65
+REC_HORIZON = 20      # 채점 기간(거래일)
+SIM_OFFSETS = (20, 15, 10, 5)   # 과거 시뮬 추천일 — 기준일로부터 거래일 오프셋
+
+
+def db():
+    os.makedirs(DATA_DIR, exist_ok=True)
+    conn = sqlite3.connect(DB_PATH, timeout=30)
+    conn.executescript(SCHEMA)
+    for col in ("industry_no TEXT", "industry_name TEXT"):
+        try:
+            conn.execute("ALTER TABLE stocks ADD COLUMN %s" % col)
+        except sqlite3.Error:
+            pass
+    for col in ("hold_days INTEGER", "source TEXT NOT NULL DEFAULT 'live'",
+                "vol_ratio REAL", "flip_day INTEGER"):
+        try:
+            conn.execute("ALTER TABLE recommendation_history ADD COLUMN %s" % col)
+        except sqlite3.Error:
+            pass
+    conn.commit()
+    return conn
+
+
+def session():
+    s = requests.Session()
+    s.headers.update(HEADERS)
+    return s
+
+
+def get_json(sess, url, tries=3, timeout=15):
+    for attempt in range(tries):
+        try:
+            r = sess.get(url, timeout=timeout)
+            if r.status_code == 200:
+                head = r.text.lstrip()[:1]
+                if head in ("{", "["):
+                    return r.json()
+                return None
+        except Exception:                                   # noqa: BLE001
+            pass
+        time.sleep(0.5 * (attempt + 1))
+    return None
+
+
+def get_chart(sess, code, count=500, timeframe="day"):
+    url = FCHART.format(code=code, tf=timeframe, count=count)
+    for attempt in range(3):
+        try:
+            r = sess.get(url, timeout=15)
+            if r.status_code == 200 and b"<item" in r.content:
+                return analyst.parse_fchart(r.content)
+        except Exception:                                   # noqa: BLE001
+            pass
+        time.sleep(0.5 * (attempt + 1))
+    return []
+
+
+CODE_RE = re.compile(r"^[0-9A-Z]{6}$")
+CHOSEONG = "ㄱㄲㄴㄷㄸㄹㅁㅂㅃㅅㅆㅇㅈㅉㅊㅋㅌㅍㅎ"
+FUND_WORDS = ("스팩", "SPAC", "기업인수목적", "리츠", "클래스",
+              "ETF", "ETN", "인덱스")
+
+
+def choseong(text):
+    """'삼성전자' → 'ㅅㅅㅈ'. 초성 검색용."""
+    out = []
+    for ch in text or "":
+        o = ord(ch) - 0xAC00
+        if 0 <= o < 11172:
+            out.append(CHOSEONG[o // 588])
+        elif ch.isalnum():
+            out.append(ch.lower())
+    return "".join(out)
+
+
+def is_preferred(name):
+    """우선주(우, 우B, 우(전환), 2우B …) 이름인지."""
+    return bool(re.search(r"우(?:B|C|\(전환\))?$", name) or re.search(r"\d우", name))
+
+
+def is_common_stock(row, strict_code=True):
+    """일반 종목(ETF·ETN·스팩·우선주·리츠·펀드 클래스 제외)."""
+    if row.get("stockEndType") != "stock":
+        return False
+    name = (row.get("stockName") or "").strip()
+    code = row.get("itemCode") or ""
+    if strict_code:
+        if not (len(code) == 6 and code.isdigit()):
+            return False
+    elif not CODE_RE.match(code):
+        return False
+    if is_preferred(name):
+        return False
+    for w in FUND_WORDS:
+        if w in name or w in name.upper():
+            return False
+    return True
+
+
+# ------------------------------------------------------------------ 시장 수집
+def collect_market(sess):
+    out = {"indices": [], "fx": None}
+    for code, label in (("KOSPI", "코스피"), ("KOSDAQ", "코스닥")):
+        d = get_json(sess, INDEX_API.format(code=code)) or {}
+        bars = get_chart(sess, code, 120)
+        closes = [b["c"] for b in bars]
+        m20 = sum(closes[-20:]) / len(closes[-20:]) if closes else None
+        m60 = sum(closes[-60:]) / len(closes[-60:]) if len(closes) >= 20 else None
+        close = analyst.to_float(d.get("closePrice")) or (closes[-1] if closes else 0)
+        chg = analyst.to_float(d.get("fluctuationsRatio")) or 0
+        out["indices"].append({
+            "code": code, "name": label,
+            "value": close, "change_pct": chg,
+            "change": analyst.to_float(d.get("compareToPreviousClosePrice")) or 0,
+            "traded_at": d.get("localTradedAt"), "status": d.get("marketStatus"),
+            "ma20": round(m20, 2) if m20 else None,
+            "ma60": round(m60, 2) if m60 else None,
+            "above20": bool(m20 and close > m20),
+            "above60": bool(m60 and close > m60),
+            "bars": [[b["d"], b["c"]] for b in bars[-60:]],
+        })
+    fx = get_json(sess, FX_API) or {}
+    res = fx.get("result") or {}
+    if res.get("closePrice"):
+        out["fx"] = {"name": res.get("name"), "value": analyst.to_float(res.get("closePrice")),
+                     "change_pct": analyst.to_float(res.get("fluctuationsRatio")),
+                     "traded_at": res.get("localTradedAt")}
+    # 지수 일봉 저장
+    return out
+
+
+def _index_state(i):
+    if not i:
+        return "자료 없음"
+    if i.get("above20") and i.get("above60"):
+        return "20·60일선 위"
+    if i.get("above20"):
+        return "20일선 위·60일선 아래"
+    if i.get("above60"):
+        return "60일선 위·20일선 아래"
+    return "20·60일선 아래"
+
+
+def regime_text(market):
+    idx = {i["code"]: i for i in market.get("indices", [])}
+    k, q = idx.get("KOSPI") or {}, idx.get("KOSDAQ") or {}
+    a20 = sum(1 for i in (k, q) if i.get("above20"))
+    a60 = sum(1 for i in (k, q) if i.get("above60"))
+    both = "코스피는 %s, 코스닥은 %s입니다. " % (_index_state(k), _index_state(q))
+    if a20 == 2 and a60 >= 1:
+        return "상승 추세", both + "지수가 이동평균 위에서 오르는 국면이라 추세를 따라가는 종목이 유리합니다."
+    if a20 == 0 and a60 == 0:
+        return "하락 추세", both + "두 지수가 모두 주요 이동평균 아래로, 신규 매수는 지지 확인 뒤 분할로 접근하는 편이 안전합니다."
+    if a20 == 0 and a60 >= 1:
+        return "조정 국면", both + "지수가 20일선을 잃은 조정 국면으로, 반등 시 저항 확인과 손절가 준수가 필요한 구간입니다."
+    if a20 == 2:
+        return "혼조", both + "지수는 20일선 위에서 버티지만 60일선 회복이 확인되지 않아 종목별 차별화가 큰 구간입니다."
+    return "혼조", both + "지수가 엇갈려 방향이 뚜렷하지 않습니다. 수급이 붙는 종목 위주로 대응하세요."
+
+
+def collect_universe(sess, log=print, skip=None):
+    """스캔 대상(시총 상위). skip(관리·거래정지·경보 코드)은 아예 넣지 않는다."""
+    skip = skip or set()
+    found, rank = [], 0
+    for market, top in (("KOSPI", KOSPI_TOP), ("KOSDAQ", KOSDAQ_TOP)):
+        got = 0
+        for page in (1, 2, 3):
+            if got >= top:
+                break
+            d = get_json(sess, MARKET_VALUE_API.format(market=market, page=page))
+            if not d:
+                log("  ! %s p%d 수집 실패" % (market, page))
+                continue
+            for row in d.get("stocks") or []:
+                if got >= top:
+                    break
+                if row.get("itemCode") in skip:
+                    continue
+                if not is_common_stock(row):
+                    continue
+                rank += 1
+                got += 1
+                found.append({
+                    "code": row["itemCode"],
+                    "name": row.get("stockName") or row["itemCode"],
+                    "market": "코스피" if market == "KOSPI" else "코스닥",
+                    "rank": rank,
+                    "price": analyst.to_float(row.get("closePrice")),
+                    "change_pct": analyst.to_float(row.get("fluctuationsRatio"), 0.0),
+                    "volume": analyst.to_float(row.get("accumulatedTradingVolumeRaw")
+                                               or row.get("accumulatedTradingVolume"), 0),
+                    "trading_value": analyst.to_float(row.get("accumulatedTradingValueRaw")
+                                                      or row.get("accumulatedTradingValue"), 0),
+                    "market_value": analyst.to_float(row.get("marketValue")),
+                })
+            time.sleep(0.15)
+        log("  %s 후보 %d종목" % (market, got))
+    return found
+
+
+# --------------------------------------------------- 관리종목·거래정지·경보
+
+def alert_session():
+    s = requests.Session()
+    s.headers.update(ALERT_HEADERS)
+    return s
+
+
+def collect_management(sess, log=print):
+    """네이버 증권 '관리종목' 목록 → {code: 종목명}."""
+    out = {}
+    for market in ("KOSPI", "KOSDAQ"):
+        before = len(out)
+        page = 1
+        while True:
+            d = get_json(sess, MANAGEMENT_API.format(market=market, page=page))
+            if not d:
+                log("  ! 관리종목 %s p%d 수집 실패" % (market, page))
+                break
+            for row in d.get("stocks") or []:
+                code = row.get("itemCode")
+                if code:
+                    out[code] = row.get("stockName") or code
+            if page * 100 >= (d.get("totalCount") or 0):
+                break
+            page += 1
+            time.sleep(0.12)
+        log("  관리종목 %s %d종목" % (market, len(out) - before))
+    return out
+
+
+def collect_alerts(sess, log=print):
+    """'관리 · 거래정지 · 경보' 목록 → {code: {"kinds": [...], "halt": bool}}."""
+    out = {}
+    for alert, label in ALERT_KINDS:
+        got, start = 0, 0
+        while True:
+            rows = get_json(sess, ALERT_API.format(start=start, alert=alert))
+            if not rows:
+                break
+            for row in rows:
+                code = row.get("itemcode")
+                if not code:
+                    continue
+                info = out.setdefault(code, {"name": row.get("itemname") or code,
+                                             "kinds": [], "halt": False})
+                if label not in info["kinds"]:
+                    info["kinds"].append(label)
+                if (row.get("tradeStopYn") == "Y"
+                        or str(row.get("manageStatusGb")) == "3"
+                        or str(row.get("tradableStatus")) in ("halt", "stop")):
+                    info["halt"] = True
+            got += len(rows)
+            if len(rows) < 100:
+                break
+            start += 100
+        if got:
+            log("  경보 %s %d종목" % (label, got))
+    return out
+
+
+def _market_value_rows(sess, market, workers=6):
+    """시총 목록을 끝까지 페이지네이션해 전 종목 행을 모은다."""
+    first = get_json(sess, MARKET_VALUE_API.format(market=market, page=1))
+    if not first:
+        return []
+    total = first.get("totalCount") or 0
+    pages = max(1, (int(total) + 99) // 100)
+    rows = list(first.get("stocks") or [])
+    urls = [MARKET_VALUE_API.format(market=market, page=p) for p in range(2, pages + 1)]
+    if urls:
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            for res in ex.map(lambda u: get_json(sess, u), urls):
+                if res:
+                    rows += res.get("stocks") or []
+    return rows
+
+
+def collect_all_stocks(sess, managed=None, alerts=None, log=print):
+    """코스피·코스닥 전체 일반 종목 마스터(all_stocks) 행을 만든다."""
+    managed = managed or {}
+    alerts = alerts or {}
+    today = time.strftime("%Y-%m-%d")
+    out, excluded = [], set()
+    for market in ("KOSPI", "KOSDAQ"):
+        t0 = time.time()
+        rows = _market_value_rows(sess, market)
+        n = 0
+        for row in rows:
+            code = row.get("itemCode") or ""
+            info = alerts.get(code) or {}
+            halt = bool(info.get("halt")) or \
+                (row.get("tradeStopType") or {}).get("name") == "HALTED" or \
+                (row.get("tradableStatus") or "") in ("halt", "stop")
+            kinds = list(info.get("kinds") or [])
+            if code in managed and "관리종목" not in kinds:
+                kinds.append("관리종목")
+            if str(info.get("manageStatusGb") or "0") not in ("0", ""):
+                # manageStatusGb 1·2·3 = 관리 지정 상태
+                if "관리종목" not in kinds:
+                    kinds.append("관리종목")
+            is_managed = 1 if "관리종목" in kinds else 0
+            status = "·".join(kinds + (["거래정지"] if halt else []))
+            if kinds or halt:
+                excluded.add(code)
+            if not is_common_stock(row, strict_code=False):
+                continue
+            name = (row.get("stockName") or code).strip()
+            out.append({
+                "code": code, "name": name,
+                "market": "코스피" if market == "KOSPI" else "코스닥",
+                "is_managed": is_managed, "is_suspended": 1 if halt else 0,
+                "excluded": 1 if (kinds or halt) else 0,
+                "status": status, "choseong": choseong(name),
+                "price": int(analyst.to_float(row.get("closePriceRaw")
+                                              or row.get("closePrice"), 0) or 0),
+                "change_pct": analyst.to_float(row.get("fluctuationsRatio"), 0.0),
+                "market_value": int(analyst.to_float(row.get("marketValueRaw")
+                                                     or row.get("marketValue"), 0) or 0),
+                "updated_at": today,
+            })
+            n += 1
+        log("  %s 전체 %d행 → 일반 종목 %d개 (%.1fs)" % (
+            market, len(rows), n, time.time() - t0))
+        time.sleep(0.1)
+    return out, excluded
+
+
+def save_all_stocks(conn, rows):
+    cur = conn.cursor()
+    cur.execute("DELETE FROM all_stocks")
+    cur.executemany(
+        "INSERT OR REPLACE INTO all_stocks(code,name,market,is_managed,is_suspended,"
+        "excluded,status,choseong,price,change_pct,market_value,updated_at) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+        [(r["code"], r["name"], r["market"], r["is_managed"], r["is_suspended"],
+          r["excluded"], r["status"], r["choseong"], r["price"], r["change_pct"],
+          r["market_value"], r["updated_at"]) for r in rows])
+    conn.commit()
+
+
+def purge_excluded(conn, codes, log=print):
+    """관리·거래정지·경보 종목은 이전 수집분까지 흔적을 지운다."""
+    codes = [c for c in set(codes or ()) if c]
+    if not codes:
+        return 0
+    cur = conn.cursor()
+    marks = ",".join("?" * len(codes))
+    removed = 0
+    for table in ("analysis", "stocks", "metrics", "fundamentals",
+                  "sector_members", "universe", "bars", "candles_tf",
+                  "flows", "news", "disclosures", "research"):
+        try:
+            cur.execute("DELETE FROM %s WHERE code IN (%s)" % (table, marks), codes)
+            if table in ("stocks", "analysis"):
+                removed = max(removed, cur.rowcount or 0)
+        except sqlite3.Error:
+            pass
+    conn.commit()
+    return removed
+
+
+# ------------------------------------------------------------------ 종목 수집
+def build_pattern_pool(conn, win=20, fwd=20, log=print):
+    """★ 과거 유사 패턴 백테스트용 창(pool) 구축.
+
+    160종목 × 일봉에서 20일 정규화 가격벡터와 이후 20일 결과를 저장한다.
+    """
+    from array import array
+    t0 = time.time()
+    cur = conn.cursor()
+    cur.execute("DROP TABLE IF EXISTS pattern_pool")
+    cur.execute("CREATE TABLE pattern_pool (code TEXT NOT NULL, date TEXT NOT NULL,"
+                " r5 REAL, r10 REAL, r20 REAL, volr REAL, vec BLOB, fwd BLOB,"
+                " hit8 INTEGER, hit10 INTEGER, stop5 INTEGER, PRIMARY KEY(code, date))")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_pool_r20 ON pattern_pool(r20)")
+    names = [r[0] for r in cur.execute("SELECT code FROM stocks").fetchall()]
+    rows = []
+    for code in names:
+        bars = [{"d": r[0], "o": r[1], "h": r[2], "l": r[3], "c": r[4], "v": r[5]}
+                for r in cur.execute("SELECT date,open,high,low,close,volume FROM bars "
+                                     "WHERE code=? ORDER BY date", (code,)).fetchall()]
+        if len(bars) < win + fwd + 5:
+            continue
+        for end in range(win - 1, len(bars) - fwd):
+            vec, volr = analyst.pattern_vector(bars, end, win)
+            base = bars[end]["c"] or 1
+            ahead = bars[end + 1:end + fwd + 1]
+            d = [round((ahead[k - 1]["c"] / base - 1) * 100, 2) for k in (1, 3, 5, 10, 20)]
+            hi = max(a["h"] for a in ahead)
+            lo = min(a["l"] for a in ahead)
+            rows.append((code, bars[end]["d"], vec[4], vec[9], vec[19], volr,
+                         array("f", vec).tobytes(), array("f", d).tobytes(),
+                         1 if hi >= base * 1.08 else 0,
+                         1 if hi >= base * 1.10 else 0,
+                         1 if lo <= base * 0.95 else 0))
+    cur.executemany("INSERT OR REPLACE INTO pattern_pool(code,date,r5,r10,r20,volr,"
+                    "vec,fwd,hit8,hit10,stop5) VALUES(?,?,?,?,?,?,?,?,?,?,?)", rows)
+    conn.commit()
+    log("    패턴 후보 %d개 (%d종목 · 20일 창 · 이후 20일 결과) %.1fs" % (
+        len(rows), len(names), time.time() - t0))
+    return len(rows)
+
+
+def _index_closes(market, market_name):
+    """분석 중인 종목 시장(코스피/코스닥) 지수 종가 시계열."""
+    idx = {i.get("code"): i for i in (market or {}).get("indices") or []}
+    code = "KOSPI" if "코스피" in (market_name or "") else "KOSDAQ"
+    bars = (idx.get(code) or {}).get("bars") or []
+    return [b[1] for b in bars if b and len(b) > 1]
+
+
+def match_patterns(conn, bars, code, limit=500, top=40):
+    """지금 20일 패턴과 비슷한 과거 구간을 찾아 백테스트 통계를 낸다."""
+    from array import array
+    if not bars or len(bars) < 40:
+        return None
+    try:
+        n = conn.execute("SELECT COUNT(*) FROM pattern_pool").fetchone()[0]
+    except sqlite3.Error:
+        return None
+    if not n:
+        return None
+    vec, _ = analyst.pattern_vector(bars, len(bars) - 1)
+    r5, r10, r20 = vec[4], vec[9], vec[19]
+    exclude_from = bars[-20]["d"]
+    sql = ("SELECT code,date,vec,fwd,hit8,hit10,stop5 FROM pattern_pool "
+           "WHERE NOT (code=? AND date>=?) AND abs(r20-?)<=6 AND abs(r10-?)<=6 "
+           "ORDER BY ((r5-?)*(r5-?) + (r10-?)*(r10-?) + (r20-?)*(r20-?)) ASC LIMIT ?")
+    try:
+        raw = conn.execute(sql, (code, exclude_from, r20, r10,
+                                 r5, r5, r10, r10, r20, r20, limit)).fetchall()
+    except sqlite3.Error:
+        return None
+    rows = []
+    for r in raw:
+        pv = list(array("f", r[2]))
+        fw = list(array("f", r[3]))
+        rows.append({"code": r[0], "date": r[1], "vec": pv,
+                     "d1": round(fw[0], 2), "d3": round(fw[1], 2), "d5": round(fw[2], 2),
+                     "d10": round(fw[3], 2), "d20": round(fw[4], 2),
+                     "hit8": r[4], "hit10": r[5], "stop5": r[6]})
+    names = {r[0]: r[1] for r in conn.execute("SELECT code,name FROM stocks").fetchall()}
+    for row in rows:
+        row["name"] = names.get(row["code"], row["code"])
+    return analyst.analog_stats(rows, vec, limit=top)
+
+
+# ------------------------------------------------------------------ 종목 수집
+def parse_metrics(d, consensus, flows, close):
+    info = {i.get("code"): i for i in (d.get("totalInfos") or [])}
+
+    def v(code):
+        return (info.get(code) or {}).get("value")
+
+    m = {
+        "per": analyst.to_float(v("per")),
+        "pbr": analyst.to_float(v("pbr")),
+        "eps": analyst.to_float(v("eps")),
+        "bps": analyst.to_float(v("bps")),
+        "cns_per": analyst.to_float(v("cnsPer")),
+        "cns_eps": analyst.to_float(v("cnsEps")),
+        "foreign_rate": analyst.to_float(v("foreignRate")),
+        "high52": analyst.to_float(v("highPriceOf52Weeks")),
+        "low52": analyst.to_float(v("lowPriceOf52Weeks")),
+        "dividend_yield": analyst.to_float(v("dividendYieldRatio")),
+        "dividend": analyst.to_float(v("dividend")),
+        "market_value_text": v("marketValue"),
+        "trading_value": analyst.parse_amount(v("accumulatedTradingValue")),
+        "per_date": (info.get("per") or {}).get("valueDesc"),
+        "target": consensus.get("target"),
+    }
+    m["flow"] = analyst._flow_summary(flows, close)
+    return m
+
+
+def parse_finance(d):
+    info = (d or {}).get("financeInfo") or {}
+    titles = info.get("trTitleList") or []
+    rows = {r.get("title"): (r.get("columns") or {}) for r in (info.get("rowList") or [])}
+
+    def cell(title, key):
+        c = (rows.get(title) or {}).get(key) or {}
+        return analyst.to_float(c.get("value"))
+
+    all_years = []
+    for t in titles:
+        key = t.get("key")
+        all_years.append({
+            "title": t.get("title"), "key": key,
+            "forecast": t.get("isConsensus") == "Y",
+            "revenue": cell("매출액", key), "op_income": cell("영업이익", key),
+            "net_income": cell("당기순이익", key),
+            "op_margin": cell("영업이익률", key), "net_margin": cell("순이익률", key),
+            "roe": cell("ROE", key), "debt_ratio": cell("부채비율", key),
+            "eps": cell("EPS", key), "per": cell("PER", key), "pbr": cell("PBR", key),
+            "bps": cell("BPS", key),
+        })
+    actual = [y for y in all_years if not y["forecast"]]
+    years = actual if len(actual) >= 2 else all_years
+    return {"years": years, "all_years": all_years,
+            "forecast": next((y for y in all_years if y["forecast"]), None)}
+
+
+def collect_stock(sess, item, log=print, min_bars=60):
+    """한 종목의 원자료를 모은다.
+
+    min_bars: 배치 스캔은 60(퀄리티), 라이브 단일 조회는 5 — 신규상장주도 볼 수 있게.
+    """
+    code = item["code"]
+    bars = get_chart(sess, code, 500, "day")
+    if len(bars) < max(5, int(min_bars or 60)):
+        return {"item": item, "error": "no bars"}
+    weekly = get_chart(sess, code, 260, "week")
+    monthly = get_chart(sess, code, 240, "month")
+    # 네이버가 비우거나 막으면 일봉에서 직접 집계한다
+    if len(weekly) < 20:
+        weekly = analyst.aggregate_weekly(bars)
+    if len(monthly) < 12:
+        monthly = analyst.aggregate_monthly(weekly or bars)
+    integ = get_json(sess, INTEGRATION.format(code=code)) or {}
+    fin = get_json(sess, FINANCE.format(code=code)) or {}
+    trend = get_json(sess, TREND.format(code=code)) or []
+    news_raw = get_json(sess, NEWS.format(code=code)) or []
+    disc = get_json(sess, DISCLOSURE.format(code=code)) or []
+
+    close = bars[-1]["c"]
+    flows = []
+    for row in trend if isinstance(trend, list) else []:
+        bd = str(row.get("bizdate") or "")
+        flows.append({
+            "date": "%s-%s-%s" % (bd[:4], bd[4:6], bd[6:8]) if len(bd) == 8 else bd,
+            "foreign": int(analyst.to_float(row.get("foreignerPureBuyQuant"), 0)),
+            "organ": int(analyst.to_float(row.get("organPureBuyQuant"), 0)),
+            "individual": int(analyst.to_float(row.get("individualPureBuyQuant"), 0)),
+            "foreign_rate": analyst.to_float(row.get("foreignerHoldRatio")),
+            "close": analyst.to_float(row.get("closePrice")),
+            "volume": int(analyst.to_float(row.get("accumulatedTradingVolume"), 0)),
+        })
+
+    research = []
+    for r in integ.get("researches") or []:
+        wdt = str(r.get("wdt") or "")
+        research.append({"dt": "%s-%s-%s" % (wdt[:4], wdt[4:6], wdt[6:8]) if len(wdt) == 8 else wdt,
+                         "title": html.unescape(r.get("tit") or ""),
+                         "broker": r.get("bnm") or ""})
+    research.sort(key=lambda x: x["dt"], reverse=True)
+
+    cons = integ.get("consensusInfo") or {}
+    consensus = {
+        "target": analyst.to_float(cons.get("priceTargetMean")),
+        "recomm": analyst.to_float(cons.get("recommMean")),
+        "date": cons.get("createDate"),
+    }
+
+    news = []
+    for group in news_raw if isinstance(news_raw, list) else []:
+        for it in (group.get("items") or []):
+            dt = str(it.get("datetime") or "")
+            news.append({
+                "dt": "%s-%s-%s %s:%s" % (dt[:4], dt[4:6], dt[6:8], dt[8:10], dt[10:12])
+                if len(dt) >= 12 else dt,
+                "title": html.unescape(it.get("title") or ""),
+                "office": it.get("officeName") or "",
+                "url": it.get("mobileNewsUrl") or "",
+            })
+    news.sort(key=lambda x: x["dt"], reverse=True)
+
+    discs = []
+    for it in disc if isinstance(disc, list) else []:
+        discs.append({"dt": str(it.get("datetime") or "")[:16].replace("T", " "),
+                      "title": it.get("title") or "", "author": it.get("author") or ""})
+    discs.sort(key=lambda x: x["dt"], reverse=True)
+
+    fundamentals = parse_finance(fin)
+    metrics = parse_metrics(integ, consensus, flows, close)
+    latest = next((y for y in reversed(fundamentals["years"])
+                   if y.get("roe") is not None), None) or {}
+    if metrics.get("roe") is None:
+        metrics["roe"] = latest.get("roe")
+    metrics["op_margin"] = latest.get("op_margin")
+    metrics["debt_ratio"] = latest.get("debt_ratio")
+    metrics["net_income"] = latest.get("net_income")
+    if metrics.get("foreign_rate") is None and flows:
+        metrics["foreign_rate"] = flows[0].get("foreign_rate")
+
+    return {"item": item, "bars": bars, "weekly": weekly[-260:],
+            "monthly": monthly[-240:], "metrics": metrics,
+            "fundamentals": fundamentals, "flows": flows, "news": news,
+            "disclosures": discs, "research": research, "consensus": consensus,
+            "industry_no": str(integ.get("industryCode") or "")}
+
+
+# -------------------------------------------------------------------- 저장/분석
+def store(conn, res, market, groups=None):
+    item = res["item"]
+    code = item["code"]
+    cur = conn.cursor()
+    bars = res["bars"]
+    trade_date = bars[-1]["d"]
+    ind_no = res.get("industry_no") or ""
+    ind_name = ((groups or {}).get(ind_no) or {}).get("name") or ""
+    cur.execute(
+        "INSERT OR REPLACE INTO stocks(code,name,market,price,change_pct,volume,"
+        "trading_value,market_value,trade_date,industry_no,industry_name) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        (code, item["name"], item["market"], int(bars[-1]["c"]),
+         analyst.to_float(item.get("change_pct"), 0.0), int(bars[-1]["v"]),
+         int(item.get("trading_value") or 0), int(item.get("market_value") or 0), trade_date,
+         ind_no, ind_name))
+    if ind_no:
+        cur.execute("INSERT OR REPLACE INTO sector_members(sector_no,sector_name,code) "
+                    "VALUES(?,?,?)", (ind_no, ind_name, code))
+    cur.execute("DELETE FROM bars WHERE code=?", (code,))
+    cur.executemany("INSERT OR REPLACE INTO bars(code,date,open,high,low,close,volume) "
+                    "VALUES(?,?,?,?,?,?,?)",
+                    [(code, b["d"], b["o"], b["h"], b["l"], b["c"], b["v"])
+                     for b in bars[-500:]])
+    cur.execute("DELETE FROM candles_tf WHERE code=?", (code,))
+    tf_rows = []
+    for tf_key, tf_name in (("weekly", "W"), ("monthly", "M")):
+        tf_rows += [(code, tf_name, b["d"], b["o"], b["h"], b["l"], b["c"], b["v"])
+                    for b in res.get(tf_key) or []]
+    cur.executemany("INSERT OR REPLACE INTO candles_tf(code,tf,date,open,high,low,"
+                    "close,volume) VALUES(?,?,?,?,?,?,?,?)", tf_rows)
+    cur.execute("INSERT OR REPLACE INTO metrics(code,json) VALUES(?,?)",
+                (code, json.dumps(res["metrics"], ensure_ascii=False)))
+    cur.execute("INSERT OR REPLACE INTO fundamentals(code,json) VALUES(?,?)",
+                (code, json.dumps(res["fundamentals"], ensure_ascii=False)))
+    cur.execute("DELETE FROM flows WHERE code=?", (code,))
+    cur.executemany("INSERT OR REPLACE INTO flows(code,date,frgn,organ,indiv,"
+                    "foreign_rate,close,volume) VALUES(?,?,?,?,?,?,?,?)",
+                    [(code, f["date"], f["foreign"], f["organ"], f["individual"],
+                      f.get("foreign_rate"), int(f["close"] or 0), f["volume"])
+                     for f in res["flows"]])
+    cur.execute("DELETE FROM news WHERE code=?", (code,))
+    cur.executemany("INSERT OR REPLACE INTO news(code,dt,title,office,url) VALUES(?,?,?,?,?)",
+                    [(code, n["dt"], n["title"], n["office"], n["url"]) for n in res["news"]])
+    cur.execute("DELETE FROM disclosures WHERE code=?", (code,))
+    cur.executemany("INSERT OR REPLACE INTO disclosures(code,dt,title,author) "
+                    "VALUES(?,?,?,?)",
+                    [(code, d["dt"], d["title"], d["author"]) for d in res["disclosures"]])
+    cur.execute("DELETE FROM research WHERE code=?", (code,))
+    cur.executemany("INSERT OR REPLACE INTO research(code,dt,title,broker) "
+                    "VALUES(?,?,?,?)",
+                    [(code, r["dt"], r["title"], r["broker"]) for r in res["research"]])
+    conn.commit()
+
+    a = analyst.analyze_stock(item, bars, res["metrics"], res["fundamentals"],
+                              res["flows"], res["news"], res["disclosures"],
+                              res["research"], res["consensus"],
+                              regime=market.get("regime"),
+                              weekly=res.get("weekly"), monthly=res.get("monthly"),
+                              index_closes=_index_closes(market, item.get("market")))
+    if a:
+        a["industry"] = ind_name
+        a["industry_no"] = ind_no
+        cur.execute("INSERT OR REPLACE INTO analysis(code,trade_date,score,json) "
+                    "VALUES(?,?,?,?)",
+                    (code, a["trade_date"], a["score"], json.dumps(a, ensure_ascii=False)))
+        conn.commit()
+    return a
+
+
+def _tf_bars(cur, code, tf):
+    return [{"d": r[0], "o": r[1], "h": r[2], "l": r[3], "c": r[4], "v": r[5]}
+            for r in cur.execute("SELECT date,open,high,low,close,volume FROM candles_tf "
+                                 "WHERE code=? AND tf=? ORDER BY date", (code, tf)).fetchall()]
+
+
+def rebuild(conn):
+    """DB의 원자료만으로 분석을 다시 계산한다."""
+    cur = conn.cursor()
+    regime = "혼조"
+    market = {}
+    try:
+        market = json.loads((cur.execute("SELECT v FROM meta WHERE k=?", ("market",)).fetchone() or ["{}"])[0] or "{}")
+        regime = market.get("regime") or "혼조"
+    except Exception:                                       # noqa: BLE001
+        pass
+    mlp_model_data = ml_model.load_model(conn)          # 자가학습 신경망 가중치(1회 로드)
+    codes = [r[0] for r in cur.execute("SELECT code FROM stocks").fetchall()]
+    n = 0
+    for code in codes:
+        bars = [{"d": r[0], "o": r[1], "h": r[2], "l": r[3], "c": r[4], "v": r[5]}
+                for r in cur.execute(
+                    "SELECT date,open,high,low,close,volume FROM bars WHERE code=? "
+                    "ORDER BY date", (code,)).fetchall()]
+        row = cur.execute("SELECT name,market,industry_no,industry_name FROM stocks "
+                          "WHERE code=?", (code,)).fetchone()
+        if not row or len(bars) < 30:
+            continue
+        weekly = _tf_bars(cur, code, "W")
+        monthly = _tf_bars(cur, code, "M")
+        item = {"code": code, "name": row[0], "market": row[1],
+                "industry_no": row[2] or "", "industry_name": row[3] or ""}
+        mrow = cur.execute("SELECT json FROM metrics WHERE code=?", (code,)).fetchone()
+        frow = cur.execute("SELECT json FROM fundamentals WHERE code=?", (code,)).fetchone()
+        metrics = json.loads(mrow[0]) if mrow else {}
+        fund = json.loads(frow[0]) if frow else {}
+        flows = [{"date": r[0], "foreign": r[1], "organ": r[2], "individual": r[3],
+                  "foreign_rate": r[4], "close": r[5], "volume": r[6]}
+                 for r in cur.execute("SELECT date,frgn,organ,indiv,foreign_rate,"
+                                      "close,volume FROM flows WHERE code=? ORDER BY date DESC",
+                                      (code,)).fetchall()]
+        news = [{"dt": r[0], "title": r[1], "office": r[2], "url": r[3]}
+                for r in cur.execute("SELECT dt,title,office,url FROM news WHERE code=? "
+                                     "ORDER BY dt DESC", (code,)).fetchall()]
+        discs = [{"dt": r[0], "title": r[1], "author": r[2]}
+                 for r in cur.execute("SELECT dt,title,author FROM disclosures WHERE code=? "
+                                      "ORDER BY dt DESC", (code,)).fetchall()]
+        research = [{"dt": r[0], "title": r[1], "broker": r[2]}
+                    for r in cur.execute("SELECT dt,title,broker FROM research WHERE code=? "
+                                         "ORDER BY dt DESC", (code,)).fetchall()]
+        consensus = {"target": metrics.get("target"), "recomm": None, "date": None}
+        close = bars[-1]["c"]
+        metrics["flow"] = analyst._flow_summary(flows, close)
+        analog = match_patterns(conn, bars, code)
+        mlp = ml_model.predict_for_bars(bars, mlp_model_data)
+        a = analyst.analyze_stock(item, bars, metrics, fund, flows, news, discs,
+                                  research, consensus, regime=regime,
+                                  weekly=weekly, monthly=monthly, analog=analog,
+                                  index_closes=_index_closes(market, item.get("market")),
+                                  mlp=mlp)
+        if a:
+            a["industry"] = row[3] or ""
+            a["industry_no"] = row[2] or ""
+            cur.execute("INSERT OR REPLACE INTO analysis(code,trade_date,score,json) "
+                        "VALUES(?,?,?,?)",
+                        (code, a["trade_date"], a["score"],
+                         json.dumps(a, ensure_ascii=False)))
+            n += 1
+    conn.commit()
+    return n
+
+
+def _now():
+    return time.strftime("%Y-%m-%d %H:%M")
+
+
+def _trade_date(conn):
+    """meta의 기준일, 없으면 일봉의 마지막 날짜."""
+    row = conn.execute("SELECT v FROM meta WHERE k='trade_date'").fetchone()
+    if row and row[0]:
+        return row[0]
+    row = conn.execute("SELECT MAX(date) FROM bars").fetchone()
+    return (row or [None])[0]
+
+
+def record_recommendations(conn, trade_date=None, log=print):
+    """그날의 Top Pick(종합 상위 15 + 65점 이상)을 'pending'으로 기록한다.
+
+    (rec_date, code) 유니크 키라 같은 날 다시 스캔해도 처음 기록이 유지된다.
+    """
+    cur = conn.cursor()
+    trade_date = trade_date or _trade_date(conn)
+    if not trade_date:
+        return 0
+    rows = cur.execute("SELECT code,score,json FROM analysis "
+                       "ORDER BY score DESC").fetchall()
+    now, seen, picks = _now(), set(), []
+    for code, score, raw in rows:
+        if len(picks) >= REC_MAX:
+            break
+        if len(picks) >= REC_TOP and (score or 0) < REC_MIN_SCORE:
+            break
+        if code in seen:
+            continue
+        try:
+            a = json.loads(raw)
+        except (TypeError, ValueError):
+            continue
+        sc = a.get("scenario") or {}
+        if not sc.get("target1") or not sc.get("stop"):
+            continue
+        seen.add(code)
+        note = analyst.rec_review_note({
+            "status": "pending", "days": 0, "rec_price": a.get("price"),
+            "target_price": int(sc["target1"]), "stop_price": int(sc["stop"]),
+            "score": int(score or 0), "mlp_prob": (a.get("mlp") or {}).get("prob_up5"),
+            "source": "live"})
+        picks.append((trade_date, code, a.get("name") or code,
+                      int(a.get("price") or 0), int(sc.get("buy_lo") or 0),
+                      int(sc.get("buy_hi") or 0), int(sc["target1"]), int(sc["stop"]),
+                      int(score or a.get("score") or 0),
+                      (a.get("mlp") or {}).get("prob_up5"), note, "live", now, now))
+    n = 0
+    for p in picks:
+        cur.execute(
+            "INSERT OR IGNORE INTO recommendation_history(rec_date,code,name,rec_price,"
+            "buy_low,buy_high,target_price,stop_price,score,mlp_prob,status,source,"
+            "review_note,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,'pending',?,?,?,?)",
+            p)
+        n += cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+    conn.commit()
+    if log:
+        log("    추천 이력 기록: 기준일 %s · Top Pick %d종목(신규 %d)" % (
+            trade_date, len(picks), n))
+    return n
+
+
+def evaluate_recommendations(conn, log=print):
+    """pending 추천을 이후 실제 일봉으로 채점한다.
+
+    · 고가 ≥ 목표가가 먼저 → hit_target (목표 달성)
+    · 저가 ≤ 손절가가 먼저 → hit_stop  (손절 이탈)
+    · 20거래일이 지나도 둘 다 안 닿으면 → expired (종가 기준 수익률)
+    같은 날 목표가·손절가를 모두 건드리면 시가에서 가까운 쪽을 먼저 닿은 것으로 본다.
+    수익률은 모두 추천 당시 종가(rec_price) 대비 %다.
+    """
+    cur = conn.cursor()
+    rows = cur.execute(
+        "SELECT id,rec_date,code,name,rec_price,target_price,stop_price,score,mlp_prob,source "
+        "FROM recommendation_history WHERE status='pending' ORDER BY rec_date").fetchall()
+    counts = {"hit_target": 0, "hit_stop": 0, "expired": 0, "progress": 0}
+    for (rid, rec_date, code, name, rec_price, target, stop,
+         score, mlp, source) in rows:
+        bars = cur.execute("SELECT date,open,high,low,close,volume FROM bars "
+                           "WHERE code=? AND date>? ORDER BY date LIMIT ?",
+                           (code, rec_date, REC_HORIZON)).fetchall()
+        rec_price = int(rec_price or 0)
+        if not bars:
+            alive = cur.execute("SELECT 1 FROM bars WHERE code=? LIMIT 1", (code,)).fetchone()
+            if not alive:
+                cur.execute("UPDATE recommendation_history SET status='expired', "
+                            "review_note=?, updated_at=? WHERE id=?",
+                            ("추천 뒤 종목 원자료가 수집 대상에서 빠져(관리·거래정지 등) "
+                             "가격으로 채점할 수 없었습니다.", _now(), rid))
+                counts["expired"] += 1
+            else:
+                note = analyst.rec_review_note({
+                    "status": "pending", "days": 0, "rec_price": rec_price,
+                    "target_price": target, "stop_price": stop, "score": score,
+                    "mlp_prob": mlp, "source": source})
+                cur.execute("UPDATE recommendation_history SET review_note=?, updated_at=? "
+                            "WHERE id=?", (note, _now(), rid))
+            continue
+        prev = cur.execute("SELECT volume FROM bars WHERE code=? AND date<=? "
+                           "ORDER BY date DESC LIMIT 20", (code, rec_date)).fetchall()
+        base_vol = (sum((v[0] or 0) for v in prev) / float(len(prev))) if prev else 0.0
+
+        hi = lo = None
+        status, days, hit_bar, flip = None, 0, None, 0
+        for i, b in enumerate(bars, 1):
+            _d, o, h, l, _c, _v = b
+            hi = h if hi is None else max(hi, h)
+            lo = l if lo is None else min(lo, l)
+            t = bool(target and h >= target)
+            s = bool(stop and l <= stop)
+            if t and s:                                  # 같은 날 양쪽 터치
+                flip = 1
+                t = abs(o - target) <= abs(o - stop)
+                s = not t
+            if t or s:
+                status = "hit_target" if t else "hit_stop"
+                days, hit_bar = i, b
+                break
+        max_ret = ((hi / rec_price - 1) * 100.0) if (hi is not None and rec_price) else None
+        min_ret = ((lo / rec_price - 1) * 100.0) if (lo is not None and rec_price) else None
+        if status is None:
+            if len(bars) < REC_HORIZON:                  # 아직 채점 전 — 진행 상황만 갱신
+                note = analyst.rec_review_note({
+                    "status": "pending", "days": len(bars), "max_ret": max_ret,
+                    "min_ret": min_ret, "rec_price": rec_price,
+                    "target_price": target, "stop_price": stop,
+                    "score": score, "mlp_prob": mlp, "source": source})
+                cur.execute("UPDATE recommendation_history SET max_ret=?, min_ret=?, "
+                            "review_note=?, updated_at=? WHERE id=?",
+                            (max_ret, min_ret, note, _now(), rid))
+                counts["progress"] += 1
+                continue
+            status, days, hit_bar = "expired", REC_HORIZON, bars[-1]
+        final_ret = ((hit_bar[4] / rec_price - 1) * 100.0) if rec_price else None
+        vol_ratio = ((hit_bar[5] / base_vol) if base_vol else None)
+        note = analyst.rec_review_note({
+            "status": status, "days": days, "max_ret": max_ret, "min_ret": min_ret,
+            "final_ret": final_ret, "rec_price": rec_price,
+            "target_price": target, "stop_price": stop, "score": score,
+            "mlp_prob": mlp, "vol_ratio": vol_ratio, "flip_day": flip,
+            "source": source})
+        cur.execute("UPDATE recommendation_history SET status=?, resolved_date=?, "
+                    "hold_days=?, max_ret=?, min_ret=?, final_ret=?, vol_ratio=?, "
+                    "flip_day=?, review_note=?, updated_at=? WHERE id=?",
+                    (status, hit_bar[0], days, max_ret, min_ret, final_ret, vol_ratio,
+                     flip, note, _now(), rid))
+        counts[status] += 1
+    refresh_notes(conn)
+    conn.commit()
+    if log and (counts["hit_target"] or counts["hit_stop"] or counts["expired"]):
+        log("    추천 채점: 목표 달성 %d · 손절 이탈 %d · 기간 만료 %d (진행 중 %d)" % (
+            counts["hit_target"], counts["hit_stop"], counts["expired"],
+            counts["progress"]))
+    return counts
+
+
+def refresh_notes(conn):
+    """저장된 채점 사실만으로 복기 코멘트를 다시 만든다(문장 개선·시뮬 문구 통일용)."""
+    cur = conn.cursor()
+    rows = cur.execute("SELECT id,status,rec_price,target_price,stop_price,score,mlp_prob,"
+                       "hold_days,max_ret,min_ret,final_ret,vol_ratio,flip_day,source,"
+                       "code,rec_date,resolved_date FROM recommendation_history").fetchall()
+    n = 0
+    for (rid, status, rec_price, target, stop, score, mlp, days,
+         mx, mn, fn, vr, flip, source, code, rec_date, resolved) in rows:
+        if status == "expired" and fn is None and mx is None:
+            continue                    # 원자료가 사라져 채점할 수 없었던 건은 기존 문구 유지
+        if vr is None and resolved and status != "pending":
+            vr = _vol_ratio_at(cur, code, rec_date, resolved)
+            if vr is not None:
+                cur.execute("UPDATE recommendation_history SET vol_ratio=? WHERE id=?", (vr, rid))
+        note = analyst.rec_review_note({
+            "status": status, "days": days or 0, "max_ret": mx, "min_ret": mn,
+            "final_ret": fn, "rec_price": rec_price, "target_price": target,
+            "stop_price": stop, "score": score, "mlp_prob": mlp,
+            "vol_ratio": vr, "flip_day": flip, "source": source})
+        cur.execute("UPDATE recommendation_history SET review_note=? WHERE id=?", (note, rid))
+        n += 1
+    return n
+
+
+def _vol_ratio_at(cur, code, rec_date, resolved):
+    """채점된 날 거래량 / 추천 전 20일 평균 거래량."""
+    row = cur.execute("SELECT volume FROM bars WHERE code=? AND date=?", (code, resolved)).fetchone()
+    prev = cur.execute("SELECT volume FROM bars WHERE code=? AND date<=? "
+                       "ORDER BY date DESC LIMIT 20", (code, rec_date)).fetchall()
+    if not row or not prev:
+        return None
+    base = sum((v[0] or 0) for v in prev) / float(len(prev))
+    return ((row[0] or 0) / base) if base else None
+
+
+def _tf_bars_upto(cur, code, tf, upto):
+    return [{"d": r[0], "o": r[1], "h": r[2], "l": r[3], "c": r[4], "v": r[5]}
+            for r in cur.execute("SELECT date,open,high,low,close,volume FROM candles_tf "
+                                 "WHERE code=? AND tf=? AND date<=? ORDER BY date",
+                                 (code, tf, upto)).fetchall()]
+
+
+def seed_simulated_recommendations(conn, log=print):
+    """처음 한 번, 과거 일봉만으로 그 시점의 추천을 재현해 'sim' 기록을 만든다.
+
+    실제 스캔으로 남긴 기록(source='live')과 섞이지 않도록 source='sim'으로 저장하고
+    화면에서도 '시뮬' 배지로 구분한다. 그 시점의 펀더멘털·뉴스·수급·신경망 값은
+    남아 있지 않으므로 가격·거래량(차트·파동·멀티봉)만으로 점수를 매긴다.
+    """
+    cur = conn.cursor()
+    try:
+        n = cur.execute("SELECT COUNT(*) FROM recommendation_history "
+                        "WHERE source='sim'").fetchone()[0]
+    except sqlite3.Error:
+        return 0
+    if n:
+        return 0
+    dates = [r[0] for r in cur.execute("SELECT DISTINCT date FROM bars ORDER BY date").fetchall()]
+    if len(dates) < max(SIM_OFFSETS) + 80:
+        return 0
+    sim_dates = []
+    for off in SIM_OFFSETS:
+        idx = len(dates) - 1 - off
+        if idx > 80:
+            sim_dates.append(dates[idx])
+    stocks = cur.execute("SELECT code,name,market FROM stocks").fetchall()
+    total = 0
+    for rec_date in sorted(set(sim_dates)):
+        scored = []
+        for code, name, market in stocks:
+            bars = [{"d": r[0], "o": r[1], "h": r[2], "l": r[3], "c": r[4], "v": r[5]}
+                    for r in cur.execute("SELECT date,open,high,low,close,volume FROM bars "
+                                         "WHERE code=? AND date<=? ORDER BY date",
+                                         (code, rec_date)).fetchall()]
+            if len(bars) < 60:
+                continue
+            metrics = {"high52": max(b["h"] for b in bars[-245:]),
+                       "low52": min(b["l"] for b in bars[-245:])}
+            weekly = _tf_bars_upto(cur, code, "W", rec_date)
+            monthly = _tf_bars_upto(cur, code, "M", rec_date)
+            try:
+                a = analyst.analyze_stock(
+                    {"code": code, "name": name, "market": market}, bars, metrics,
+                    {}, [], [], [], [], {}, weekly=weekly or None, monthly=monthly or None)
+            except Exception:                            # noqa: BLE001
+                continue
+            if not a:
+                continue
+            sc = a.get("scenario") or {}
+            if not sc.get("target1") or not sc.get("stop"):
+                continue
+            scored.append((a["score"], code, name, a["price"], sc))
+        scored.sort(key=lambda x: (-x[0], x[1]))
+        now = _now()
+        for score, code, name, price, sc in scored[:REC_TOP]:
+            cur.execute(
+                "INSERT OR IGNORE INTO recommendation_history(rec_date,code,name,rec_price,"
+                "buy_low,buy_high,target_price,stop_price,score,mlp_prob,status,source,"
+                "created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,NULL,'pending','sim',?,?)",
+                (rec_date, code, name, int(price or 0), int(sc.get("buy_lo") or 0),
+                 int(sc.get("buy_hi") or 0), int(sc["target1"]), int(sc["stop"]),
+                 int(score or 0), now, now))
+            total += cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+        conn.commit()
+        if log:
+            log("    과거 시뮬 추천 %s · %d종목 재현(가격·거래량 기준)" % (
+                rec_date, min(len(scored), REC_TOP)))
+    return total
+
+
+def save_market(conn, market):
+    cur = conn.cursor()
+    regime, text = regime_text(market)
+    market["regime"] = regime
+    market["regime_text"] = text
+    cur.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('market',?)",
+                (json.dumps(market, ensure_ascii=False),))
+    for idx in market["indices"]:
+        cur.execute("DELETE FROM index_bars WHERE code=?", (idx["code"],))
+        cur.executemany("INSERT OR REPLACE INTO index_bars(code,date,close) "
+                        "VALUES(?,?,?)", [(idx["code"], d, c) for d, c in idx.get("bars", [])])
+
+
+def _rebuild_sectors(conn):
+    """저장된 원자료로 섹터·장중 시나리오만 다시 만든다."""
+    cur = conn.cursor()
+
+    def meta_obj(key, default):
+        row = cur.execute("SELECT v FROM meta WHERE k=?", (key,)).fetchone()
+        try:
+            return json.loads(row[0]) if row else default
+        except (ValueError, TypeError):
+            return default
+
+    market = meta_obj("market", {})
+    glob = meta_obj("global", {})
+    groups = meta_obj("industry_groups", {})
+    groups.pop("_meta", None)
+    trade_date = (cur.execute("SELECT MAX(date) FROM bars").fetchone() or [""])[0]
+    stats = sectors.build_sector_stats(conn, groups, trade_date)
+    intra = sectors.build_intraday(market, glob, stats, trade_date)
+    sectors.save(conn, "sectors", stats)
+    sectors.save(conn, "intraday", intra)
+    print("섹터·시나리오 재생성: %s" % intra["summary"])
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--codes", default="")
+    ap.add_argument("--workers", type=int, default=8)
+    ap.add_argument("--rebuild-only", action="store_true")
+    args = ap.parse_args()
+
+    conn = db()
+    if args.rebuild_only:
+        try:
+            excl = [r[0] for r in conn.execute(
+                "SELECT code FROM all_stocks WHERE excluded=1").fetchall()]
+        except sqlite3.Error:
+            excl = []
+        if excl:
+            purge_excluded(conn, excl)
+        print("[추천 이력] 과거 pending 채점 · 시뮬 시드 · 복기가중 재학습")
+        evaluate_recommendations(conn)
+        seed_simulated_recommendations(conn)
+        evaluate_recommendations(conn)
+        build_pattern_pool(conn)
+        model = ml_model.train_from_db(conn, log=print)
+        if model:
+            print("MLP 학습 완료: 표본 %d · 검증 적중률 %s%% · AUC %s · Top %s" % (
+                model["n"], model["val"].get("acc"), model["val"].get("auc"),
+                ", ".join(x["label"] for x in model["importance"][:4])))
+        n = rebuild(conn)
+        print("재분석 완료: %d종목" % n)
+        record_recommendations(conn)
+        evaluate_recommendations(conn)
+        _rebuild_sectors(conn)
+        conn.close()
+        return 0
+
+    sess = session()
+    t0 = time.time()
+
+    print("[1/5] 시장 지수·환율 · 글로벌 선행지표")
+    market = collect_market(sess)
+    regime, text = regime_text(market)
+    market["regime"], market["regime_text"] = regime, text
+    for idx in market["indices"]:
+        print("    %s %s (%+.2f%%) 20일선 %s / 60일선 %s" % (
+            idx["name"], format(idx["value"], ",.2f"), idx["change_pct"],
+            "위" if idx["above20"] else "아래", "위" if idx["above60"] else "아래"))
+    if market["fx"]:
+        print("    원/달러 %s (%+.2f%%)" % (format(market["fx"]["value"], ","),
+                                             market["fx"]["change_pct"] or 0))
+    groups = sectors.collect_industry_groups(sess)
+    glob = sectors.collect_global(sess, market["indices"][0]["traded_at"][:10]
+                                  if market["indices"] and market["indices"][0].get("traded_at")
+                                  else None)
+    print("    업종 분류 %d개" % len(groups))
+    for gi in glob["indices"]:
+        print("    %s %s (%+.2f%%)" % (gi["name"], format(gi["value"], ",.2f"),
+                                        gi["change_pct"] or 0))
+    if glob["fx"]:
+        print("    원/달러 %s (%+.2f%%)" % (format(glob["fx"]["value"], ",.1f"),
+                                            glob["fx"]["change_pct"] or 0))
+    for code, fl in (glob.get("flows") or {}).items():
+        print("    %s 수급 %s: 외국인 %s억 · 기관 %s억 · 개인 %s억" % (
+            code, fl["date"], format(fl["foreign"], "+,.0f"),
+            format(fl["institution"], "+,.0f"), format(fl["personal"], "+,.0f")))
+
+    print("[2/6] 관리·거래정지·경보 목록 · 전 종목 마스터")
+    managed = collect_management(sess)
+    alerts = collect_alerts(alert_session())
+    all_rows, excluded = collect_all_stocks(sess, managed, alerts)
+    save_all_stocks(conn, all_rows)
+    excluded |= set(managed) | set(alerts)
+    purged = purge_excluded(conn, excluded)
+    print("    all_stocks %d개 (관리·경보·정지 표시 %d개, 추천 제외 %d개) · 이전 수집분 정리 %d행" % (
+        len(all_rows), sum(1 for r in all_rows if r["excluded"]), len(excluded), purged))
+
+    print("[3/6] 스캔 유니버스(관리·거래정지·경보 제외)")
+    universe = collect_universe(sess, skip=excluded)
+    if args.codes:
+        wanted = set(c.strip() for c in args.codes.split(",") if c.strip())
+        universe = [u for u in universe if u["code"] in wanted]
+    if args.limit:
+        universe = universe[: args.limit]
+    print("    수집 대상 %d종목" % len(universe))
+    cur = conn.cursor()
+    cur.executemany("INSERT OR REPLACE INTO universe(code,name,market,rank) VALUES(?,?,?,?)",
+                    [(u["code"], u["name"], u["market"], u["rank"]) for u in universe])
+    conn.commit()
+
+    print("[4/6] 종목별 데이터 수집 · 분석")
+    done, fails = [0], []
+
+    def work(item):
+        try:
+            res = collect_stock(sess, item)
+        except Exception as exc:                            # noqa: BLE001
+            fails.append((item["code"], str(exc)))
+            return None
+        done[0] += 1
+        if done[0] % 10 == 0:
+            print("    ... %d/%d (%.0fs)" % (done[0], len(universe), time.time() - t0))
+        if res.get("error"):
+            fails.append((item["code"], res["error"]))
+            return None
+        return res
+
+    ok = 0
+    with ThreadPoolExecutor(max_workers=args.workers) as ex:
+        for res in ex.map(work, universe):
+            if not res:
+                continue
+            try:
+                a = store(conn, res, market, groups)
+                if a:
+                    ok += 1
+            except Exception as exc:                        # noqa: BLE001
+                fails.append((res["item"]["code"], "store: %s" % exc))
+
+    save_market(conn, market)
+
+    print("[4.5/6] 추천 이력 채점 · 과거 시뮬 시드 · 패턴 풀 · 신경망 학습(복기가중) · 재계산")
+    evaluate_recommendations(conn)            # 지난 추천을 실제 일봉으로 먼저 채점
+    seed_simulated_recommendations(conn)      # 처음 한 번만 — 과거 일봉 재현 기록
+    evaluate_recommendations(conn)            # 시뮬 기록도 바로 채점
+    build_pattern_pool(conn)
+    nn = ml_model.train_from_db(conn, log=print)
+    if nn:
+        print("    MLP 학습: 표본 %d건(종목 %d) · 검증 적중률 %s%% · AUC %s · 손실 %s→%s · Top %s" % (
+            nn["n"], nn.get("codes"), nn["val"].get("acc"), nn["val"].get("auc"),
+            nn["loss"].get("start"), nn["loss"].get("end"),
+            ", ".join(x["label"] for x in nn["importance"][:4])))
+    n_recalc = rebuild(conn)
+    print("    재계산 %d종목 (볼린저·RSI탈출·이평수렴·ATR·거래량·OBV·매물대·VWAP·RS·유사패턴·타점 반영)" % n_recalc)
+    record_recommendations(conn)              # 그날 Top Pick을 실전 기록으로 남긴다
+    evaluate_recommendations(conn)
+
+    trade_date = cur.execute("SELECT MAX(date) FROM bars").fetchone()[0]
+    cur.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('global',?)",
+                (json.dumps(glob, ensure_ascii=False),))
+    cur.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('industry_groups',?)",
+                (json.dumps(dict(groups, **{"_meta": {"count": len(groups)}}),
+                           ensure_ascii=False),))
+
+    print("[5/6] 섹터 전망 · 장중 시나리오")
+    sector_stats = sectors.build_sector_stats(conn, groups, trade_date)
+    intraday = sectors.build_intraday(market, glob, sector_stats, trade_date)
+    sectors.save(conn, "sectors", sector_stats)
+    sectors.save(conn, "intraday", intraday)
+    print("    시나리오: %s" % intraday["summary"])
+
+    cur.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('built_at',?)",
+                (time.strftime("%Y-%m-%d %H:%M"),))
+    cur.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('trade_date',?)", (trade_date,))
+    cur.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('stock_count',?)", (str(ok),))
+    conn.commit()
+
+    print("[6/6] 검증")
+    print("    DB %s (%.1fMB)" % (DB_PATH, os.path.getsize(DB_PATH) / 1e6))
+    print("    종목 %d · 일봉 %d행 · 주·월봉 %d행 · 분석 %d건 · 기준일 %s" % (
+        cur.execute("SELECT COUNT(*) FROM stocks").fetchone()[0],
+        cur.execute("SELECT COUNT(*) FROM bars").fetchone()[0],
+        cur.execute("SELECT COUNT(*) FROM candles_tf").fetchone()[0],
+        cur.execute("SELECT COUNT(*) FROM analysis").fetchone()[0], trade_date))
+    print("    all_stocks %d개 (코스피 %d · 코스닥 %d) · 관리 %d · 거래정지 %d" % (
+        cur.execute("SELECT COUNT(*) FROM all_stocks").fetchone()[0],
+        cur.execute("SELECT COUNT(*) FROM all_stocks WHERE market='코스피'").fetchone()[0],
+        cur.execute("SELECT COUNT(*) FROM all_stocks WHERE market='코스닥'").fetchone()[0],
+        cur.execute("SELECT COUNT(*) FROM all_stocks WHERE is_managed=1").fetchone()[0],
+        cur.execute("SELECT COUNT(*) FROM all_stocks WHERE is_suspended=1").fetchone()[0]))
+    leak = [r[0] for r in cur.execute("SELECT code FROM analysis").fetchall()
+            if r[0] in excluded]
+    print("    관리·경보 누출 %d건%s" % (len(leak), (" " + ",".join(leak[:5])) if leak else " (0 = 정상)"))
+    card_leak = []
+    try:
+        for key in ("sectors", "intraday"):
+            blob = cur.execute("SELECT v FROM meta WHERE k=?", (key,)).fetchone()
+            if blob:
+                card_leak += [c for c in re.findall(r'"code"\s*:\s*"([0-9A-Z]{6})"', blob[0])
+                              if c in excluded]
+    except sqlite3.Error:
+        pass
+    print("    섹터·장중 시나리오 카드 누출 %d건%s" % (
+        len(card_leak), (" " + ",".join(card_leak[:5])) if card_leak else " (0 = 정상)"))
+    if fails:
+        print("    실패 %d건: %s" % (len(fails), fails[:5]))
+    top = cur.execute("SELECT code,score FROM analysis ORDER BY score DESC LIMIT 10").fetchall()
+    print("    상위 점수:", ", ".join("%s(%d)" % (c, s) for c, s in top))
+    conn.close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

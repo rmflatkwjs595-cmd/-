@@ -1,0 +1,48 @@
+plugins {
+    id 'com.android.application'
+}
+
+// 앱이 불러올 웹사이트 주소.
+//   ./gradlew assembleDebug -PAPP_URL=https://xxxx.onrender.com  (또는 -PAPP_URL=...)
+//   지정하지 않으면 아래 기본값을 쓴다.
+def appUrl = (project.findProperty("APP_URL") ?: "https://doyoung-stock-analyst.onrender.com").toString().trim()
+if (!(appUrl ==~ /^https?:\/\/.+/)) {
+    throw new GradleException("APP_URL은 http(s)://로 시작하는 주소여야 합니다: ${appUrl}")
+}
+
+android {
+    namespace 'com.doyoung.stockanalyst'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId "com.doyoung.stockanalyst"
+        minSdk 24
+        targetSdk 34
+        versionCode 1
+        versionName "1.0"
+        buildConfigField "String", "APP_URL", "\"${appUrl}\""
+    }
+
+    buildFeatures {
+        buildConfig true
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    buildTypes {
+        debug {
+            minifyEnabled false
+        }
+        release {
+            minifyEnabled false
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+        }
+    }
+
+    lint {
+        abortOnError false
+    }
+}

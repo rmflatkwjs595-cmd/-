@@ -1,0 +1,810 @@
+# -*- coding: utf-8 -*-
+"""AI 주식 애널리스트 - Flask 백엔드.
+
+GET /api/load            시장 브리핑 + Top Pick 카드 목록(64KB 미만) + 4대 타점별 추천 + rec_stats 요약
+GET /api/recs            추천 이력 전체(목표가·손절가 도달 채점·복기 코멘트) — 트래커 필터/전체 보기용
+GET /api/stock/<code>    종목 상세 리포트(DB) · 없으면 네이버 라이브 분석(신규상장주는 일봉 5개부터)
+                         — 관리·거래정지·경보 종목은 분석은 그대로 보여 주고 경고 배지(warn)를 함께 준다
+GET /api/search?q=       전 종목(all_stocks: 이름·코드·초성) + 네이버 자동완성
+
+데이터는 analyst.db(SQLite)에 있고, 없으면 네이버 증권 API를 즉석 호출한다.
+"""
+
+import json
+import os
+import re
+import sqlite3
+
+from flask import Flask, jsonify, request, send_from_directory
+
+import analyst
+import build_db
+import ml_model
+import sectors
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+DATA_DIR = os.environ.get("DATA_DIR") or HERE
+DB_PATH = os.path.join(DATA_DIR, "analyst.db")
+
+CODE_RE = re.compile(r"^[0-9A-Za-z]{6}$")
+JAMO = "ㄱㄲㄴㄷㄸㄹㅁㅂㅃㅅㅆㅇㅈㅉㅊㅋㅌㅍㅎ"
+SETUP_KEYS = ("bounce", "pre_rally", "breakout", "pullback")
+SETUP_N = 10        # 타점별 추천 종목 수(/api/load 64KB 유지)
+TOP_N = 15          # 탭별 카드 수
+CHART_BARS = 180    # 상세 차트 일봉 수
+TF_LIMIT = {"day": CHART_BARS, "week": 156, "month": 120, "year": 15}
+
+app = Flask(__name__)
+
+
+# ------------------------------------------------------- web / PWA (정적 화면)
+# index.html(PWA 화면) · manifest · 서비스 워커 · 앱 아이콘을 같은 서버에서 서빙한다.
+MANIFEST = {
+    "name": "나만의 주식 애널리스트",
+    "short_name": "주식애널",
+    "description": "AI 주식 애널리스트 — 시장 브리핑, 타점별 추천, 종목 상세 분석",
+    "lang": "ko",
+    "start_url": "/",
+    "scope": "/",
+    "display": "standalone",
+    "orientation": "any",
+    "theme_color": "#0b0f17",
+    "background_color": "#0b0f17",
+    "icons": [
+        {"src": "/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any"},
+        {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any"},
+    ],
+}
+
+# 설치 조건(installability)을 만족하는 최소 서비스 워커.
+# 캐시를 두지 않고 네트워크로 그대로 넘겨서, 서버 화면·시세가 항상 최신으로 보이게 한다.
+SW_JS = """/* 나만의 주식 애널리스트 - PWA service worker (fetch pass-through) */
+const VERSION = 'stock-analyst-v1';
+
+self.addEventListener('install', (event) => {
+  self.skipWaiting();
+});
+
+self.addEventListener('activate', (event) => {
+  event.waitUntil(self.clients.claim());
+});
+
+self.addEventListener('fetch', (event) => {
+  if (event.request.method !== 'GET') return;
+  event.respondWith(fetch(event.request, { cache: 'no-store' }));
+});
+"""
+
+
+@app.get("/")
+def index_page():
+    """웹사이트 첫 화면(PWA)."""
+    return send_from_directory(HERE, "index.html", max_age=0)
+
+
+@app.get("/manifest.json")
+def manifest():
+    resp = jsonify(MANIFEST)
+    resp.headers["Content-Type"] = "application/manifest+json; charset=utf-8"
+    resp.headers["Cache-Control"] = "public, max-age=3600"
+    return resp
+
+
+@app.get("/sw.js")
+def service_worker():
+    resp = app.response_class(SW_JS, mimetype="application/javascript")
+    resp.headers["Cache-Control"] = "no-cache"
+    resp.headers["Service-Worker-Allowed"] = "/"
+    return resp
+
+
+@app.get("/icon-192.png")
+def icon_192():
+    return send_from_directory(HERE, "icon-192.png", mimetype="image/png", max_age=604800)
+
+
+@app.get("/icon-512.png")
+def icon_512():
+    return send_from_directory(HERE, "icon-512.png", mimetype="image/png", max_age=604800)
+
+
+@app.get("/favicon.ico")
+def favicon():
+    return send_from_directory(HERE, "icon-192.png", mimetype="image/png", max_age=604800)
+
+
+# ------------------------------------------------------------------ helpers
+def _ensure_seeded(conn):
+    try:
+        has_tbl = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='recommendation_history'"
+        ).fetchone()
+        cnt = conn.execute("SELECT COUNT(*) FROM recommendation_history").fetchone()[0] if has_tbl else 0
+        has_mlp = conn.execute("SELECT 1 FROM meta WHERE k='mlp_model'").fetchone()
+        if has_tbl and cnt > 0 and has_mlp:
+            return
+        import _seed_recs
+        seed = _seed_recs.load_seed()
+        if not has_tbl or cnt == 0:
+            conn.execute("""CREATE TABLE IF NOT EXISTS recommendation_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                rec_date TEXT NOT NULL, code TEXT NOT NULL, name TEXT NOT NULL,
+                rec_price REAL, buy_low REAL, buy_high REAL,
+                target_price REAL, stop_price REAL, score REAL, mlp_prob REAL,
+                status TEXT NOT NULL DEFAULT 'pending', resolved_date TEXT,
+                hold_days INTEGER, max_ret REAL, min_ret REAL, final_ret REAL,
+                vol_ratio REAL, flip_day INTEGER DEFAULT 0,
+                source TEXT NOT NULL DEFAULT 'live',
+                review_note TEXT, created_at TEXT, updated_at TEXT,
+                UNIQUE(rec_date, code))""")
+            cols = ["rec_date", "code", "name", "rec_price", "buy_low", "buy_high",
+                    "target_price", "stop_price", "score", "mlp_prob", "status",
+                    "resolved_date", "hold_days", "max_ret", "min_ret", "final_ret",
+                    "vol_ratio", "flip_day", "source", "review_note",
+                    "created_at", "updated_at"]
+            ph = ",".join("?" for _ in cols)
+            sql = f"INSERT OR IGNORE INTO recommendation_history ({','.join(cols)}) VALUES ({ph})"
+            for r in (seed.get("recs") or []):
+                conn.execute(sql, [r.get(c) for c in cols])
+        if not has_mlp:
+            for k, v in (seed.get("metas") or {}).items():
+                conn.execute("INSERT OR IGNORE INTO meta (k, v) VALUES (?, ?)", (k, v))
+        conn.commit()
+    except Exception:                                       # noqa: BLE001
+        pass
+
+
+def db():
+    if not os.path.exists(DB_PATH):
+        return None
+    conn = sqlite3.connect(DB_PATH, timeout=10)
+    conn.row_factory = sqlite3.Row
+    _ensure_seeded(conn)
+    return conn
+
+
+def meta(conn, key, default=None):
+    row = conn.execute("SELECT v FROM meta WHERE k=?", (key,)).fetchone()
+    return row["v"] if row else default
+
+
+def breadth(conn):
+    try:
+        r = conn.execute("SELECT SUM(change_pct>0) u, SUM(change_pct<0) d, "
+                         "SUM(change_pct=0) f, COUNT(*) n FROM stocks").fetchone()
+    except sqlite3.Error:
+        return {"up": 0, "down": 0, "flat": 0, "n": 0}
+    if not r:
+        return {"up": 0, "down": 0, "flat": 0, "n": 0}
+    return {"up": r["u"] or 0, "down": r["d"] or 0, "flat": r["f"] or 0, "n": r["n"] or 0}
+
+
+def best_master(a):
+    return max(a["masters"].values(), key=lambda m: m["score"])
+
+
+def _regime(conn):
+    try:
+        market = json.loads(meta(conn, "market", "{}") or "{}")
+        return market.get("regime")
+    except (ValueError, sqlite3.Error):
+        return None
+
+
+def _market_meta():
+    """meta의 market(지수 60일 종가 포함) — 라이브 분석의 상대강도 계산용."""
+    conn = db()
+    if conn is None:
+        return {}
+    try:
+        return json.loads(meta(conn, "market", "{}") or "{}")
+    except (ValueError, sqlite3.Error):
+        return {}
+    finally:
+        conn.close()
+
+
+def _index_closes(market_name):
+    idx = {i.get("code"): i for i in (_market_meta().get("indices") or [])}
+    code = "KOSPI" if "코스피" in (market_name or "") else "KOSDAQ"
+    bars = (idx.get(code) or {}).get("bars") or []
+    return [b[1] for b in bars if b and len(b) > 1]
+
+
+def _analog_for(bars, code):
+    """과거 유사 패턴 백테스트(패턴 풀은 build_db가 만들어 둔다)."""
+    if not os.path.exists(DB_PATH):
+        return None
+    try:
+        conn = sqlite3.connect(DB_PATH, timeout=5)
+        try:
+            return build_db.match_patterns(conn, bars, code)
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return None
+
+
+def all_stock(conn, code):
+    """all_stocks 마스터 한 행(관리종목·거래정지 여부). 없으면 None."""
+    if conn is None:
+        return None
+    try:
+        return conn.execute(
+            "SELECT code,name,market,is_managed,is_suspended,excluded,status "
+            "FROM all_stocks WHERE code=?", (code,)).fetchone()
+    except sqlite3.Error:
+        return None
+
+
+def mlp_model(conn):
+    """meta에 저장된 자가학습 신경망 가중치(없으면 None). numpy는 ml_model 안에서만 쓴다."""
+    if conn is None:
+        return None
+    try:
+        return ml_model.load_model(conn)
+    except Exception:                                       # noqa: BLE001
+        return None
+
+
+def mlp_summary(conn):
+    """/api/load용 신경망 요약 — 학습 표본 수·최근 검증 적중률·Top 4 지표."""
+    if conn is None:
+        return None
+    try:
+        raw = ml_model.model_json(conn)
+    except Exception:                                       # noqa: BLE001
+        return None
+    if not raw:
+        return None
+    try:
+        m = json.loads(raw)
+    except ValueError:
+        return None
+    val = m.get("val") or {}
+    rec = m.get("rec") or {}
+    return {"n": m.get("n"), "acc": val.get("acc"), "auc": val.get("auc"),
+            "top": [x.get("label") for x in (m.get("importance") or [])[:4]],
+            "rec": {"n": rec.get("cases"), "w": rec.get("w")} if rec.get("cases") else None,
+            "at": m.get("trained_at")}
+
+
+# --------------------------------------------------- 추천 이력 · 복기 트래커
+REC_RECENT = 10            # /api/load에 싣는 최근 추천·채점 건수(64KB 유지)
+REC_TAG = {"hit_target": "hit", "hit_stop": "stop", "expired": "exp", "pending": "wait"}
+
+
+def _rec_short_note(status, days):
+    """트래커 목록용 한 줄 요약(긴 복기 코멘트는 /api/recs에서)."""
+    d = int(days or 0)
+    if status == "hit_target":
+        return "%d거래일 만에 목표가 터치" % d
+    if status == "hit_stop":
+        return "%d거래일 만에 손절가 이탈" % d
+    if status == "expired":
+        return "%d거래일 만료" % d
+    return "오늘 추천 · 채점 대기" if d <= 0 else "진행 중 %d거래일" % d
+
+
+def _rec_row(r, brief=True):
+    status = r["status"] or "pending"
+    row = {"d": (r["rec_date"] or "")[5:], "code": r["code"],
+           "nm": r["name"] or r["code"], "st": REC_TAG.get(status, "wait"),
+           "rec": r["rec_price"], "tg": r["target_price"], "sl": r["stop_price"],
+           "src": "sim" if (r["source"] or "live") == "sim" else "live"}
+    for key, col in (("mx", "max_ret"), ("mn", "min_ret")):
+        v = r[col]
+        row[key] = round(v, 1) if v is not None else None
+    if r["final_ret"] is not None:
+        row["ret"] = round(r["final_ret"], 1)
+    if brief:
+        row["dy"] = r["hold_days"]
+        row["buy"] = [r["buy_low"], r["buy_high"]]
+        row["note"] = _rec_short_note(status, r["hold_days"])
+    else:
+        row["res"] = r["resolved_date"]
+        row["days"] = r["hold_days"]
+        row["score"] = r["score"]
+        row["mlp"] = r["mlp_prob"]
+        row["buy"] = [r["buy_low"], r["buy_high"]]
+        row["note"] = r["review_note"] or ""
+    return row
+
+
+def rec_stats(conn, recent=REC_RECENT):
+    """추천 이력 요약 — 전체/진행중/목표/손절/만료 건수, 승률, 최근 10건.
+
+    /api/load에 실리므로 건수는 숫자만, 최근 목록은 한 줄 요약만 담는다.
+    """
+    if conn is None:
+        return None
+    try:
+        rows = conn.execute(
+            "SELECT rec_date,code,name,status,source,rec_price,buy_low,buy_high,"
+            "target_price,stop_price,score,mlp_prob,resolved_date,hold_days,"
+            "max_ret,min_ret,final_ret,review_note FROM recommendation_history "
+            "ORDER BY rec_date DESC, score DESC").fetchall()
+    except sqlite3.Error:
+        return None
+    if not rows:
+        return {"n": 0, "hit": 0, "stop": 0, "exp": 0, "wait": 0, "graded": 0,
+                "win": None, "live": 0, "sim": 0, "w": ml_model.REPLAY_WEIGHT,
+                "recent": []}
+    cnt = {"hit": 0, "stop": 0, "exp": 0, "wait": 0}
+    live = 0
+    for r in rows:
+        cnt[REC_TAG.get(r["status"] or "pending", "wait")] += 1
+        if (r["source"] or "live") == "live":
+            live += 1
+    graded = cnt["hit"] + cnt["stop"] + cnt["exp"]
+    # 최근 채점 결과를 먼저, 남는 자리는 가장 최근(오늘) 추천으로 채운다
+    resolve = [r for r in rows if (r["status"] or "pending") != "pending"]
+    pending = [r for r in rows if (r["status"] or "pending") == "pending"]
+    # 이길 때·질 때 평균은 목표가/손절가를 터치한 가격 기준 수익률(추천 당시 종가 대비)
+    def _lvl_ret(r, col):
+        base, lvl = r["rec_price"], r[col]
+        return ((lvl / base - 1) * 100.0) if (base and lvl) else None
+    wins = [x for x in (_lvl_ret(r, "target_price") for r in resolve
+                        if r["status"] == "hit_target") if x is not None]
+    losses = [x for x in (_lvl_ret(r, "stop_price") for r in resolve
+                          if r["status"] == "hit_stop") if x is not None]
+    pick = resolve[:max(1, recent - 3)] + pending[:recent]
+    return {"n": len(rows), "hit": cnt["hit"], "stop": cnt["stop"], "exp": cnt["exp"],
+            "wait": cnt["wait"], "graded": graded,
+            "win": (int(round(cnt["hit"] * 100.0 / graded)) if graded else None),
+            "aw": (round(sum(wins) / len(wins), 1) if wins else None),
+            "al": (round(sum(losses) / len(losses), 1) if losses else None),
+            "live": live, "sim": len(rows) - live, "w": ml_model.REPLAY_WEIGHT,
+            "recent": [_rec_row(r) for r in pick[:recent]]}
+
+
+def status_fields(managed, suspended, row=None):
+    """관리종목·거래정지 표시값. 추천에서는 제외된 종목임을 알리는 경고 배지용."""
+    status = (row["status"] if row is not None and row["status"] else "") or ""
+    if not status:
+        parts = []
+        if managed:
+            parts.append("관리종목")
+        if suspended:
+            parts.append("거래정지")
+        status = "·".join(parts)
+    warn = None
+    if managed:
+        warn = {"managed": True, "suspended": bool(suspended), "status": status or "관리종목",
+                "text": "⚠️ 관리종목 (추천 제외 대상)"}
+    elif suspended:
+        warn = {"managed": False, "suspended": True, "status": status or "거래정지",
+                "text": "⚠️ 거래정지 종목 (추천 제외 대상)"}
+    elif status:
+        warn = {"managed": False, "suspended": False, "status": status,
+                "text": "⚠️ %s 지정 (추천 제외 대상)" % status}
+    return {"managed": bool(managed), "suspended": bool(suspended),
+            "status": status, "warn": warn}
+
+
+# --------------------------------------------------------------------- load
+@app.get("/api/load")
+def load():
+    conn = db()
+    if conn is None:
+        return jsonify(error="db_missing",
+                       message="분석 DB가 없습니다. build_db.py를 실행해 주세요."), 503
+    try:
+        market = json.loads(meta(conn, "market", "{}") or "{}")
+        glob = json.loads(meta(conn, "global", "{}") or "{}")
+        sect = json.loads(meta(conn, "sectors", "{}") or "{}")
+        intra = json.loads(meta(conn, "intraday", "{}") or "{}")
+        trade_date = meta(conn, "trade_date", "-")
+        rows = conn.execute("SELECT score,json FROM analysis ORDER BY score DESC").fetchall()
+
+        items = []
+        for r in rows:
+            try:
+                items.append((r["score"], json.loads(r["json"])))
+            except ValueError:
+                continue
+
+        top_items = items[:TOP_N]
+        wave_items = sorted(
+            [t for t in items if t[1]["wave"]["phase"] in ("w3", "w2", "w5", "w4")],
+            key=lambda t: (-t[1]["wave"]["score"], -t[0]))[:TOP_N]
+        master_items = sorted(
+            [t for t in items if best_master(t[1])["score"] >= 60],
+            key=lambda t: (-best_master(t[1])["score"], -t[0]))[:TOP_N]
+        flow_items = sorted(
+            [t for t in items if t[1]["scores"]["flow"] >= 62
+             and t[1]["scores"]["news"] >= 55],
+            key=lambda t: -(t[1]["scores"]["flow"] * 0.6 + t[1]["scores"]["news"] * 0.4))[:TOP_N]
+
+        # 4대 타점(바닥 반등·상승 직전·돌파 매매·눌림목) 별 추천
+        setup_lists = {}
+        for key in SETUP_KEYS:
+            ranked = sorted(
+                [t for t in items
+                 if ((t[1].get("setups") or {}).get("scores") or {}).get(key, 0) >= 45],
+                key=lambda t: -(((t[1]["setups"]["scores"] or {}).get(key, 0))))[:SETUP_N]
+            setup_lists[key] = ranked
+
+        cards, lists = {}, {}
+        for name, group in (("top", top_items), ("wave", wave_items),
+                            ("masters", master_items), ("flow", flow_items)):
+            lists[name] = []
+            for score, a in group:
+                code = a["code"]
+                if code not in cards:
+                    cards[code] = analyst.pick_fields(a)
+                lists[name].append(code)
+
+        # 섹터 필터용: 업종별 종목 코드
+        sector_map = {}
+        try:
+            for r in conn.execute("SELECT code,industry_no FROM stocks "
+                                  "WHERE industry_no IS NOT NULL AND industry_no<>''"):
+                sector_map.setdefault(str(r["industry_no"]), []).append(r["code"])
+        except sqlite3.Error:
+            sector_map = {}
+
+        # 섹터 대장주·약세 섹터 대장주도 카드가 있어야 필터 목록에서 바로 열린다
+        extra = set()
+        for s in (sect.get("strong") or []) + (sect.get("weak") or []):
+            for l in s.get("leaders") or []:
+                extra.add(l["code"])
+        by_code = {a["code"]: a for _, a in items}
+        for code in extra:
+            if code not in cards and code in by_code:
+                cards[code] = analyst.pick_fields(by_code[code])
+
+        # 타점 목록은 카드가 있는 종목만 남긴다(새 카드는 몇 개만 — 64KB 유지)
+        setup_out = {key: [] for key in SETUP_KEYS}
+        budget = [8]
+        max_len = max([len(v) for v in setup_lists.values()] or [0])
+        for slot in range(max_len):
+            for key in SETUP_KEYS:            # 타점별로 번갈아 카드를 채운다
+                ranked = setup_lists.get(key) or []
+                if slot >= len(ranked):
+                    continue
+                a = ranked[slot][1]
+                code = a["code"]
+                if code not in cards:
+                    if budget[0] <= 0:
+                        continue
+                    cards[code] = analyst.pick_fields(a)
+                    budget[0] -= 1
+                setup_out[key].append(code)
+        setup_lists = setup_out
+        # sector_map은 cards에 포함된 종목만 유지해 초기 페이로드를 64KB 미만으로 유지
+        sector_map = {k: [c for c in v if c in cards] for k, v in sector_map.items()}
+        sector_map = {k: v for k, v in sector_map.items() if v}
+
+        # /api/load은 64KB 미만 유지: 전체 업종 표는 화면에 쓰는 필드만 남긴다
+        sect_lite = dict(sect)
+        if isinstance(sect_lite.get("all"), list):
+            sect_lite["all"] = [{"no": r.get("no"), "name": r.get("name"),
+                                "score": r.get("score"), "day_chg": r.get("day_chg"),
+                                "ret5": r.get("ret5"), "flow5": r.get("flow5")}
+                               for r in sect["all"]]
+
+        return jsonify(
+            trade_date=trade_date,
+            # market.indices의 60일 종가 시계열(bars)은 화면에서 쓰지 않는다 — /api/load 64KB 유지
+            market=dict(market, breadth=breadth(conn),
+                        indices=[{k: v for k, v in i.items() if k != "bars"}
+                                 for i in (market.get("indices") or [])]),
+            global_market=glob,
+            sectors=sect_lite,
+            intraday=intra,
+            sector_map=sector_map,
+            lists=dict(lists, **{"setups": setup_lists}),
+            stocks=cards,
+            mlp_info=mlp_summary(conn),
+            rec_stats=rec_stats(conn),
+            count=len(items),
+        )
+    finally:
+        conn.close()
+
+
+@app.get("/api/recs")
+def recs():
+    """추천 이력 전체(복기 코멘트 포함) — 트래커의 필터·전체 보기용.
+
+    /api/load 64KB를 지키려고 목록은 여기서 따로 준다(앱에서는 이 호출로 전체를 받고,
+    보기 전용 링크처럼 막힌 환경에서는 /api/load의 최근 10건으로 동작한다).
+    응답이 무한정 커지지 않게 최근 500건까지만 준다.
+    """
+    conn = db()
+    if conn is None:
+        return jsonify(error="db_missing",
+                       message="분석 DB가 없습니다. build_db.py를 실행해 주세요."), 503
+    try:
+        try:
+            rows = conn.execute(
+                "SELECT rec_date,code,name,status,source,rec_price,buy_low,buy_high,"
+                "target_price,stop_price,score,mlp_prob,resolved_date,hold_days,"
+                "max_ret,min_ret,final_ret,review_note FROM recommendation_history "
+                "ORDER BY rec_date DESC, status='pending', score DESC LIMIT 500").fetchall()
+        except sqlite3.Error:
+            return jsonify(items=[], stats=None, message="추천 이력 테이블이 없습니다.")
+        return jsonify(items=[_rec_row(r, brief=False) for r in rows],
+                       stats=rec_stats(conn))
+    finally:
+        conn.close()
+
+
+# -------------------------------------------------------------------- stock
+def db_report(conn, code):
+    row = conn.execute("SELECT json FROM analysis WHERE code=?", (code,)).fetchone()
+    if not row:
+        return None
+    try:
+        return json.loads(row["json"])
+    except ValueError:
+        return None
+
+
+def db_chart(conn, code, limit=CHART_BARS):
+    r = conn.execute("SELECT date,open,high,low,close,volume FROM bars WHERE code=? "
+                     "ORDER BY date DESC LIMIT ?", (code, limit)).fetchall()
+    return [[x["date"], x["open"], x["high"], x["low"], x["close"], x["volume"]]
+            for x in reversed(r)]
+
+
+def db_candles(conn, code, tf, limit):
+    try:
+        r = conn.execute("SELECT date,open,high,low,close,volume FROM candles_tf "
+                         "WHERE code=? AND tf=? ORDER BY date DESC LIMIT ?",
+                         (code, tf, limit)).fetchall()
+    except sqlite3.Error:
+        return []
+    return [[x["date"], x["open"], x["high"], x["low"], x["close"], x["volume"]]
+            for x in reversed(r)]
+
+
+def _dicts(rows):
+    return [{"d": r[0], "o": r[1], "h": r[2], "l": r[3], "c": r[4], "v": r[5]}
+            for r in rows or []]
+
+
+def tf_payload(day, week, month):
+    """일·주·월·년봉 시계열과 타임프레임별 이평선 배열."""
+    if not week:
+        week = analyst.aggregate_weekly(_dicts(day))
+    if not month:
+        month = analyst.aggregate_monthly(_dicts(week))
+    year = analyst.aggregate_yearly(_dicts(month))[-TF_LIMIT["year"]:]
+    year = [[y["d"], y["o"], y["h"], y["l"], y["c"], y["v"]] for y in year]
+    candles = {"day": day, "week": week, "month": month, "year": year}
+    mas = {k: analyst.ma_arrays_for(_dicts(v), k) for k, v in candles.items()}
+    return candles, mas
+
+
+def live_report(code, regime=None, row=None, model=None):
+    """DB에 없는 종목은 네이버에서 바로 받아 분석한다. 저장된 신경망 가중치로 MLP 추론도 함께 한다."""
+    sess = build_db.session()
+    basic = build_db.get_json(sess, build_db.STOCK_BASIC.format(code=code))
+    if not basic:
+        return None
+    exch = (basic.get("stockExchangeType") or {}).get("code")
+    item = {"code": code, "name": basic.get("stockName") or code,
+            "market": "코스피" if exch == "KS" else "코스닥",
+            "price": analyst.to_float(basic.get("closePrice")), "market_value": 0}
+    res = build_db.collect_stock(sess, item, log=lambda *a: None, min_bars=5)
+    if not res or res.get("error"):
+        return None
+    ind_no = res.get("industry_no") or ""
+    ind_name = ""
+    if ind_no:
+        try:
+            groups = sectors.collect_industry_groups(sess)
+            ind_name = (groups.get(ind_no) or {}).get("name") or ""
+        except Exception:                                   # noqa: BLE001
+            ind_name = ""
+    item["industry_no"], item["industry_name"] = ind_no, ind_name
+    analog = _analog_for(res["bars"], code)
+    mlp = ml_model.predict_for_bars(res["bars"], model)
+    a = analyst.analyze_stock(item, res["bars"], res["metrics"], res["fundamentals"],
+                              res["flows"], res["news"], res["disclosures"],
+                              res["research"], res["consensus"], regime=regime,
+                              weekly=res.get("weekly"), monthly=res.get("monthly"),
+                              analog=analog, index_closes=_index_closes(item["market"]),
+                              mlp=mlp)
+    if not a:
+        return None
+    if mlp:
+        a["mlp"] = dict(mlp, model=ml_model.public_info(model))
+    chart = [[b["d"], b["o"], b["h"], b["l"], b["c"], b["v"]]
+             for b in res["bars"][-CHART_BARS:]]
+    week = [[b["d"], b["o"], b["h"], b["l"], b["c"], b["v"]]
+            for b in (res.get("weekly") or [])[-TF_LIMIT["week"]:]]
+    month = [[b["d"], b["o"], b["h"], b["l"], b["c"], b["v"]]
+             for b in (res.get("monthly") or [])[-TF_LIMIT["month"]:]]
+    a["live"] = True
+    a["industry"] = ind_name
+    a["industry_no"] = ind_no
+    # 관리종목·거래정지면 경고 배지 정보를 함께 싣는다(분석 자체는 동일하게 보여 준다)
+    managed = bool(basic.get("isManagement")) or bool(row is not None and row["is_managed"])
+    suspended = ((basic.get("tradeStopType") or {}).get("name") == "HALTED"
+                 or (basic.get("tradableStatus") or "") in ("halt", "stop")
+                 or bool(row is not None and row["is_suspended"]))
+    a.update(status_fields(managed, suspended, row))
+    return a, chart, week, month
+
+
+@app.get("/api/stock/<code>")
+def stock(code):
+    if not CODE_RE.match(code):
+        return jsonify(error="bad_code"), 400
+    conn = db()
+    regime = _regime(conn) if conn is not None else None
+    row = all_stock(conn, code)
+    model = mlp_model(conn)               # 자가학습 신경망 가중치(있으면 라이브 추론에도 사용)
+    if conn is not None:
+        try:
+            a = db_report(conn, code)
+            if a:
+                day = db_chart(conn, code)
+                week = db_candles(conn, code, "W", TF_LIMIT["week"])
+                month = db_candles(conn, code, "M", TF_LIMIT["month"])
+                candles, mas = tf_payload(day, week, month)
+                a = dict(a)
+                a["live"] = False
+                managed = bool(row["is_managed"]) if row is not None else False
+                suspended = bool(row["is_suspended"]) if row is not None else False
+                a.update(status_fields(managed, suspended, row))
+                if model:
+                    a["mlp"] = dict(a.get("mlp") or {}, model=ml_model.public_info(model))
+                return jsonify(report=a, bars=candles["day"], ma=mas["day"],
+                               candles_day=candles["day"], candles_week=candles["week"],
+                               candles_month=candles["month"], candles_year=candles["year"],
+                               mas=mas)
+        finally:
+            conn.close()
+
+    live = live_report(code, regime, row=row, model=model)
+    if not live:
+        return jsonify(error="not_found",
+                       message="해당 종목의 데이터를 가져오지 못했습니다."), 404
+    a, day, week, month = live
+    candles, mas = tf_payload(day, week, month)
+    return jsonify(report=a, bars=candles["day"], ma=mas["day"],
+                   candles_day=candles["day"], candles_week=candles["week"],
+                   candles_month=candles["month"], candles_year=candles["year"],
+                   mas=mas)
+
+
+# ------------------------------------------------------------------- search
+def is_jamo(text):
+    return bool(text) and all(ch in JAMO or ch.isspace() for ch in text)
+
+
+def search_all(conn, q, limit=12):
+    """all_stocks(코스피·코스닥 전 종목)에서 이름·코드·초성으로 찾는다."""
+    score_join = ("LEFT JOIN (SELECT code, MAX(score) AS score FROM analysis "
+                  "GROUP BY code) a ON a.code = s.code ")
+    if is_jamo(q):
+        rows = conn.execute(
+            "SELECT s.code,s.name,s.market,s.price,s.change_pct,s.is_managed,"
+            "s.is_suspended,s.excluded,s.status,a.score "
+            "FROM all_stocks s " + score_join +
+            "WHERE s.choseong LIKE ? "
+            "ORDER BY s.excluded, LENGTH(s.name), s.market_value DESC LIMIT ?",
+            (q.replace(" ", "") + "%", limit)).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT s.code,s.name,s.market,s.price,s.change_pct,s.is_managed,"
+            "s.is_suspended,s.excluded,s.status,a.score "
+            "FROM all_stocks s " + score_join +
+            "WHERE s.name LIKE ? OR s.code LIKE ? "
+            "ORDER BY (s.code=?) DESC, (s.name LIKE ?) DESC, s.excluded, "
+            "LENGTH(s.name), COALESCE(a.score,-1) DESC LIMIT ?",
+            ("%" + q + "%", q + "%", q, q + "%", limit)).fetchall()
+    out = []
+    for r in rows:
+        out.append({"code": r["code"], "name": r["name"], "market": r["market"],
+                    "price": r["price"], "chg": round(r["change_pct"] or 0, 2),
+                    "score": r["score"], "is_managed": bool(r["is_managed"]),
+                    "is_suspended": bool(r["is_suspended"]),
+                    "status": r["status"] or "",
+                    "src": "db" if r["score"] is not None else "all"})
+    return out
+
+
+@app.get("/api/search")
+def search():
+    q = (request.args.get("q") or "").strip()
+    if not q:
+        return jsonify(items=[])
+    out, seen = [], set()
+    conn = db()
+    if conn is not None:
+        try:
+            out = search_all(conn, q)
+            seen = {r["code"] for r in out}
+        except sqlite3.Error:
+            out, seen = [], set()
+        finally:
+            conn.close()
+
+    # DB에 없는 종목은 네이버 자동완성으로 보강
+    if len(out) < 12:
+        try:
+            sess = build_db.session()
+            url = build_db.AC_API.format(q=build_db.requests.utils.quote(q))
+            d = build_db.get_json(sess, url) or {}
+            for it in ((d.get("result") or {}).get("items") or [])[:12]:
+                code = it.get("code")
+                if not code or code in seen:
+                    continue
+                if it.get("stockEndType") != "stock" or it.get("isEtf"):
+                    continue
+                name = it.get("name") or code
+                if build_db.is_preferred(name) or "스팩" in name or "기업인수목적" in name:
+                    continue
+                out.append({"code": code, "name": name,
+                            "market": it.get("typeName") or "",
+                            "price": None, "chg": None, "score": None,
+                            "is_managed": False, "is_suspended": False,
+                            "status": "", "src": "live"})
+                seen.add(code)
+        except Exception:                                   # noqa: BLE001
+            pass
+    return jsonify(items=out[:12])
+
+
+@app.post("/api/_import_recs")
+def import_recs():
+    role = request.headers.get("X-User-Role")
+    if role and role != "owner":
+        return jsonify(error="forbidden"), 403
+    data = request.get_json(silent=True) or {}
+    recs = data.get("recs") or []
+    metas = data.get("metas") or {}
+    if not os.path.exists(DB_PATH):
+        return jsonify(error="no_db"), 500
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        conn.execute("""CREATE TABLE IF NOT EXISTS recommendation_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            rec_date TEXT NOT NULL, code TEXT NOT NULL, name TEXT NOT NULL,
+            rec_price REAL, buy_low REAL, buy_high REAL,
+            target_price REAL, stop_price REAL, score REAL, mlp_prob REAL,
+            status TEXT NOT NULL DEFAULT 'pending', resolved_date TEXT,
+            hold_days INTEGER, max_ret REAL, min_ret REAL, final_ret REAL,
+            vol_ratio REAL, flip_day INTEGER DEFAULT 0,
+            source TEXT NOT NULL DEFAULT 'live',
+            review_note TEXT, created_at TEXT, updated_at TEXT,
+            UNIQUE(rec_date, code))""")
+        cols = ["rec_date", "code", "name", "rec_price", "buy_low", "buy_high",
+                "target_price", "stop_price", "score", "mlp_prob", "status",
+                "resolved_date", "hold_days", "max_ret", "min_ret", "final_ret",
+                "vol_ratio", "flip_day", "source", "review_note",
+                "created_at", "updated_at"]
+        ph = ",".join("?" for _ in cols)
+        upd = ",".join(f"{c}=excluded.{c}" for c in cols if c not in ("rec_date", "code"))
+        sql = (f"INSERT INTO recommendation_history ({','.join(cols)}) VALUES ({ph}) "
+               f"ON CONFLICT(rec_date, code) DO UPDATE SET {upd}")
+        for r in recs:
+            conn.execute(sql, [r.get(c) for c in cols])
+        for k, v in metas.items():
+            conn.execute("INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)", (k, v))
+        conn.commit()
+        n = conn.execute("SELECT COUNT(*) FROM recommendation_history").fetchone()[0]
+    finally:
+        conn.close()
+    return jsonify(ok=True, count=n)
+
+
+@app.get("/api/health")
+def health():
+    conn = db()
+    n = 0
+    if conn is not None:
+        try:
+            n = conn.execute("SELECT COUNT(*) FROM analysis").fetchone()[0]
+        finally:
+            conn.close()
+    return jsonify(ok=True, stocks=n)
+
+
+if __name__ == "__main__":
+    app.run(host="127.0.0.1", port=5057, debug=False)

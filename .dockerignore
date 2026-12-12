@@ -1,0 +1,8 @@
+.git
+.gitignore
+.github
+android
+tools
+__pycache__
+*.pyc
+tmp
