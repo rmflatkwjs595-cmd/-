@@ -43,6 +43,7 @@ cd android
 
 - 앱은 `BuildConfig.APP_URL` 한 주소만 불러오는 전체 화면 WebView입니다.
 - 같은 도메인 링크는 앱 안에서, 외부 링크는 기본 브라우저로 엽니다. 뒤로가기는 웹 히스토리.
+- 화면이 열리지 않으면 앱 안에서 **서버 주소 변경**으로 다른 주소를 넣을 수 있습니다(기기에 저장).
 - 디버그 서명 키는 `android/keystore/debug.keystore`에 자동 생성됩니다(커밋하지 않음).
 - GitHub Actions(`build-apk.yml`)에서도 빌드해 아티팩트로 받을 수 있습니다:
   `gh workflow run build-apk.yml -f app_url=https://내주소.onrender.com`
