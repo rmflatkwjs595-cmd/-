@@ -17,6 +17,7 @@
     --flat:#8b95a1;
     --gold:#3182f6; --gold-bg:#e8f3ff; --gold-line:#d3e5ff;
     --buy:#8b95a1;
+    --ok:#0b9e6d; --ok-bg:#e6f7ef;
     --shadow:0 2px 10px rgba(15,23,42,.04);
     --shadow-sm:0 1px 2px rgba(15,23,42,.04);
     --shadow-lg:0 16px 44px rgba(15,23,42,.16);
@@ -35,6 +36,7 @@
     --flat:#6f7783;
     --gold:#4b93fb; --gold-bg:#16273f; --gold-line:#27405f;
     --buy:#6f7783;
+    --ok:#2ad39a; --ok-bg:#10281f;
     --shadow:0 2px 10px rgba(0,0,0,.35);
     --shadow-sm:0 1px 2px rgba(0,0,0,.45);
     --shadow-lg:0 20px 50px rgba(0,0,0,.6);
@@ -264,6 +266,27 @@
         align-items:center; justify-content:center; color:var(--dim); z-index:2}
   .star.on{color:#ffb020}
   .star svg{width:19px; height:19px}
+
+  /* ---------------- 🎯 매수가 도달 TOP 10 ---------------- */
+  .fchip.bry{grid-column:span 2; border-color:var(--gold-line); background:var(--accent-bg);
+             color:var(--accent); font-weight:800}
+  .fchip.bry.on{background:var(--accent); border-color:var(--accent); color:#fff}
+  .br-rk{display:inline-flex; align-items:center; justify-content:center; min-width:26px;
+         height:21px; padding:0 6px; margin-right:7px; border-radius:7px;
+         background:var(--accent); color:#fff; font-size:11.5px; font-weight:800;
+         letter-spacing:-.02em; vertical-align:3px; font-variant-numeric:tabular-nums}
+  .card.br.top1 .br-rk{background:#e3a008}
+  .br-badge{display:flex; align-items:center; gap:8px; margin-top:13px; padding:8px 11px;
+            border-radius:11px; font-size:12px; font-weight:800; letter-spacing:-.02em;
+            line-height:1.35; min-width:0}
+  .br-badge .t{flex:1 1 auto; min-width:0; white-space:nowrap; overflow:hidden;
+               text-overflow:ellipsis}
+  .br-badge .d{flex:0 0 auto; margin-left:auto; font-size:11px; font-weight:600;
+               color:var(--muted); font-variant-numeric:tabular-nums; white-space:nowrap}
+  .br-badge.in{background:var(--ok-bg); color:var(--ok)}
+  .br-badge.in .d{color:var(--ok); opacity:.8}
+  .br-badge.near{background:var(--sunk); color:var(--ink2)}
+  .c-hero .v.br-rg{font-size:16.5px; letter-spacing:-.045em}
 
   .empty-box{border:1px dashed var(--line); border-radius:var(--r); padding:32px 18px;
              text-align:center; color:var(--muted); font-size:13px; background:var(--card);
@@ -948,6 +971,7 @@
   </div>
   <div class="sec-h"><h2 id="sec-title">오늘의 추천 종목</h2><div class="d" id="sec-desc"></div><div class="c" id="sec-c"></div></div>
   <div class="fchips" id="fchips" hidden>
+    <button class="fchip bry" data-style="buy_ready">🎯 매수가 도달 TOP10</button>
     <button class="fchip on" data-style="all">전체</button>
     <button class="fchip" data-style="bounce">🔁 바닥 반등</button>
     <button class="fchip" data-style="pre_rally">🚀 상승 직전</button>
@@ -1373,6 +1397,8 @@
     watch:"내가 담아 둔 종목과 메모"
   };
   var STYLE_INFO={
+    buy_ready:{t:"🎯 매수가 도달 TOP 10",
+               d:"추천 매수가 구간에 들어왔거나 근접한 종목 — 점수·손익비·수급 종합 순"},
     all:{t:"기법 전체", d:"차트·타점·대가기법·수급 신호를 모두 훑은 종목"},
     bounce:{t:"바닥 반등", d:"저점권에서 과매도 탈출·거래량 유입이 겹친 종목"},
     pre_rally:{t:"상승 직전", d:"이평·볼린저 압축에 거래량 고갈 — 상승 준비 구간"},
@@ -1523,11 +1549,103 @@
     }).catch(function(){ state.recsFail=true; });
   }
 
+  /* ---------------- 🎯 매수가 도달 TOP 10 ---------------- */
+  var SU_LABELS=["바닥 반등","상승 직전","돌파 매매","눌림목"];
+
+  function brRows(){
+    var L=(state.load&&state.load.lists)||{};
+    return L.buy_ready||[];
+  }
+
+  function brEntryOf(code){
+    var rows=brRows();
+    for(var i=0;i<rows.length;i++){ if(rows[i].code===code) return rows[i]; }
+    return null;
+  }
+
+  /* 상세 모달에서 '추천 당시 매수가'와 지금 시나리오의 매수 구간이 다를 때 이유를 밝혀 준다 */
+  function brSheetPanel(a){
+    var z=state.brZone;
+    if(!z || z.code!==a.code || z.src!=="rec") return "";
+    var d=state.load||{}, c=(d.buy_cards||{})[z.code]||(d.stocks||{})[z.code];
+    if(!c) return "";
+    return '<div class="panel"><div class="p-hd"><span class="l">🎯</span><h3>추천 매수가 도달</h3>'+
+      '<span class="r">'+esc(z.label||"")+'</span></div>'+
+      '<div class="rows">'+
+        '<div class="row"><span class="ico">◈</span><span class="lbl">추천 당시 매수가'+
+          '<small>추천 이력에 남아 있는 구간</small></span>'+
+          '<span class="val">'+won(c.buy_lo)+" ~ "+won(c.buy_hi)+'</span></div>'+
+        '<div class="row"><span class="ico">◐</span><span class="lbl">현재가'+
+          '<small>추천 매수가 '+((z.zone==="in_zone"||num(z.dist)>0)?"상단":"하단")+' 대비</small></span>'+
+          '<span class="val">'+won(a.price)+" ("+(num(z.dist)>0?"+":"")+fix(z.dist,1)+"%)"+'</span></div>'+
+      '</div>'+
+      '<div class="tiny" style="padding:2px 11px 4px">아래 매매 계획은 오늘 기준으로 다시 계산한 값이라, '+
+      '추천 때보다 가격이 내려와 매수 구간이 더 아래로 잡혔습니다.</div></div>';
+  }
+
+  function brBestSetup(c){
+    if(!(c.su&&c.su.length)) return "";
+    var bv=0, bi=0;
+    for(var i=0;i<c.su.length;i++){ if(num(c.su[i])>bv){ bv=num(c.su[i]); bi=i; } }
+    return bv>=50? SU_LABELS[bi]+" "+n(bv) : "";
+  }
+
+  function brCard(it,rank){
+    var d=state.load||{};
+    var c=(d.buy_cards||{})[it.code]||(d.stocks||{})[it.code];
+    if(!c) return "";
+    var g=gradeOf(num(c.score));
+    var starred=state.watch[c.code];
+    var inz=it.zone==="in_zone";
+    var unit=CUR?'<span class="won">'+CUR+'</span>':"";
+    var exp=c.exp, dist=num(it.dist), px=num(c.price);
+    var risk=(isNum(c.stop)&&px>0)?(num(c.stop)/px-1)*100:null;
+    var su=brBestSetup(c);
+    return '<article class="card br'+(rank===1?" top1":"")+' '+g.c+'" data-code="'+esc(c.code)+'">'+
+      '<div class="tap" data-open="'+esc(c.code)+'" role="button" tabindex="0">'+
+        '<div class="c-top">'+
+          '<div class="c-nm"><div class="n"><span class="br-rk">#'+rank+'</span>'+esc(c.name)+'</div>'+
+            '<div class="c-tag">'+(c.ind?'<span class="ind">'+esc(c.ind)+'</span>':'')+
+              '<span class="mk">'+esc(c.market||"")+' '+esc(c.code||"")+'</span></div></div>'+
+          '<span class="c-score"><b>'+n(c.score)+'<small>점</small></b>'+
+            '<i>'+esc(c.stance||g.l)+'</i></span>'+
+        '</div>'+
+        '<div class="br-badge '+(inz?"in":"near")+'">'+
+          '<span class="t">'+esc(it.label||"")+'</span>'+
+          (isNum(it.dist)?'<span class="d">'+((inz||dist>0)?"상단":"하단")+' 대비 '+(dist>0?"+":"")+fix(dist,1)+'%</span>':'')+
+        '</div>'+
+        '<div class="c-hero">'+
+          '<div class="hcol"><span class="lb">현재가</span>'+
+            '<span class="v">'+won(c.price)+unit+'</span>'+
+            '<span class="sub '+cls(c.chg)+'">'+pct(c.chg)+'</span></div>'+
+          '<div class="hcol r"><span class="lb">추천 매수가</span>'+
+            '<span class="v br-rg">'+won(c.buy_lo)+' ~ '+won(c.buy_hi)+'</span>'+
+            '<span class="sub">현재가가 구간 '+(inz?"안":(dist>0?"위":"아래"))+'</span></div>'+
+        '</div>'+
+        '<div class="trade">'+
+          '<div class="tc tgt"><div class="k">목표가</div><div class="v up">'+won(c.target)+'</div>'+
+            '<div class="s up">'+(isNum(exp)?sgn(exp)+fix(exp,1)+"%":"-")+'</div></div>'+
+          '<div class="tc"><div class="k">손절가</div><div class="v down">'+won(c.stop)+'</div>'+
+            '<div class="s">'+(risk==null?"-":"리스크 "+fix(Math.abs(risk),1)+"%")+'</div></div>'+
+          '<div class="tc"><div class="k">손익비</div><div class="v">'+fix(c.rr,2)+'</div>'+
+            '<div class="s">'+(c.rr>=2?"손익비 양호":(c.rr>=1?"손익비 보통":(c.rr>0?"손익비 불리":"-")))+'</div></div>'+
+        '</div>'+
+        ((su||c.mlp_p!=null||isNum(it.flow)||it.src==="rec")?'<div class="c-foot">'+
+          (su?'<span class="mtf mid">'+esc(su)+'</span>':'')+
+          (c.mlp_p!=null?'<span class="mtf nn '+nnCls(c.mlp_p)+'">AI <b>'+n(c.mlp_p)+'</b>%</span>':'')+
+          (isNum(it.flow)?'<span class="mtf">수급 '+n(it.flow)+'</span>':'')+
+          (it.src==="rec"?'<span class="mtf mid">추천 이력</span>':'')+'</div>':'')+
+        (c.summary?'<div class="c-sum">'+esc(c.summary)+'</div>':'')+
+      '</div>'+
+      '<button class="star'+(starred?' on':'')+'" data-star="'+esc(c.code)+'" aria-label="관심종목">'+
+        starSVG(!!starred)+'</button></article>';
+  }
+
   function renderList(){
     var d=state.load||{}, stocks=d.stocks||{};
     var el=$("list");
     var chips=$("fchips");
-    if(chips) chips.hidden=(state.tab!=="style");
+    if(chips) chips.hidden=(state.tab!=="style" && state.tab!=="top");
     if(state.tab==="sector"){
       if(state.sector && state.sector.no){ renderFiltered(); }
       else { renderSectors(); }
@@ -1551,6 +1669,18 @@
       $("sec-c").textContent=all.length+"종목";
       return;
     }
+    if(state.style==="buy_ready"){
+      var brs=brRows();
+      var info=STYLE_INFO.buy_ready;
+      $("sec-title").textContent=info.t;
+      $("sec-desc").textContent=info.d;
+      el.innerHTML=brs.map(function(it,i){ return brCard(it, it.rank||i+1); }).join("")||
+        '<div class="empty-box">지금은 추천 매수가 구간에 들어왔거나 근접한 종목이 없습니다.<br>'+
+        '가격이 매수 구간 근처로 오면 여기에 모입니다.</div>';
+      $("sec-c").textContent=brs.length+"종목";
+      syncChips();
+      return;
+    }
     if(state.tab==="style"){
       var info=STYLE_INFO[state.style]||STYLE_INFO.all;
       var codes=styleCodes(state.style);
@@ -1568,6 +1698,7 @@
     var cards=top.map(function(code){ var c=stocks[code]; return c?cardHTML(c):""; }).join("");
     el.innerHTML=cards||'<div class="empty-box">표시할 종목이 없습니다.</div>';
     $("sec-c").textContent=top.length+"종목";
+    syncChips();
   }
 
   function syncChips(){
@@ -1579,6 +1710,7 @@
 
   function selectTab(name){
     state.tab=name;
+    if(name==="top" && state.style!=="buy_ready") state.style="all";
     if(name!=="sector") state.sector=null;
     [].forEach.call(document.querySelectorAll(".tab"),function(t){
       t.classList.toggle("on", t.getAttribute("data-tab")===name);
@@ -1597,8 +1729,11 @@
   var chipsEl=$("fchips");
   if(chipsEl) chipsEl.addEventListener("click",function(e){
     var b=e.target.closest("[data-style]"); if(!b) return;
-    state.style=b.getAttribute("data-style")||"all";
+    var k=b.getAttribute("data-style")||"all";
+    state.style=k;
     sset("analyst:style", state.style);
+    // 기법 필터는 기법별 탭에서 본다(추천 탭의 '전체'는 오늘의 추천 종목으로 돌아간다)
+    if(state.tab==="top" && k!=="buy_ready" && k!=="all"){ selectTab("style"); return; }
     renderList();
   });
 
@@ -1622,7 +1757,13 @@
     var cl=e.target.closest("[data-clear-sector]");
     if(cl){ state.sector=null; renderList(); return; }
     var op=e.target.closest("[data-open]");
-    if(op){ openSheet(op.getAttribute("data-open")); return; }
+    if(op){
+      var oc=op.getAttribute("data-open");
+      state.brZone=null;
+      openSheet(oc);
+      state.brZone=brEntryOf(oc);      // 매수가 도달 카드로 열었을 때만 안내 패널을 붙인다
+      return;
+    }
     var sc=e.target.closest("[data-sector]");
     if(sc){
       var no=sc.getAttribute("data-sector");
@@ -1825,6 +1966,7 @@
         '<span class="s">관리·거래정지·경보 종목은 추천 목록에서 빠집니다. 분석은 참고용으로만 보세요.</span></div>';
     }
     out+=chartPanelHTML(a,dat);
+    out+=brSheetPanel(a);
     out+=plan4HTML(a,sc);
     out+=setupStripHTML(a);
     out+=pillsHTML(a);
@@ -2503,6 +2645,7 @@
     if(tab && ["top","sector","intraday","style","review","watch"].indexOf(tab)>=0) state.tab=tab;
     var style=sget("analyst:style");
     if(style && STYLE_INFO[style]) state.style=style;
+    if(state.tab==="top" && state.style!=="buy_ready") state.style="all";
     var sub=sget("analyst:sub");
     if(sub && ["mtf","mw","flow","risk"].indexOf(sub)>=0) state.sub=sub;
     state.gopen=(sget("analyst:gopen")==="1");
@@ -2536,8 +2679,9 @@
     var l=d.lists||{}, s=d.sectors||{}, it=d.intraday||{};
     var sc=(s.strong||[]).map(function(x){ return x.no+":"+x.score; }).join(",");
     var gl=((d.global_market||{}).indices||[]).map(function(x){ return x.code+x.change_pct; }).join(",");
+    var br=(l.buy_ready||[]).map(function(x){ return x.code+x.zone; }).join(",");
     return [d.trade_date, (l.top||[]).join(","), (l.wave||[]).join(","),
-            (l.masters||[]).join(","), (l.flow||[]).join(","), sc, gl, it.gap||""].join("|");
+            (l.masters||[]).join(","), (l.flow||[]).join(","), br, sc, gl, it.gap||""].join("|");
   }
   lastSig=sig(state.load);
   document.addEventListener("visibilitychange",function(){

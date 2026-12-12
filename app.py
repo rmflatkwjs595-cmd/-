@@ -31,10 +31,16 @@ JAMO = "ㄱㄲㄴㄷㄸㄹㅁㅂㅃㅅㅆㅇㅈㅉㅊㅋㅌㅍㅎ"
 SETUP_KEYS = ("bounce", "pre_rally", "breakout", "pullback")
 SETUP_N = 10        # 타점별 추천 종목 수(/api/load 64KB 유지)
 TOP_N = 15          # 탭별 카드 수
+BUY_READY_N = 10    # 🎯 매수가 도달 TOP 10 종목 수
+BUY_NEAR_LO = 0.985 # 매수가 하단 -1.5%까지는 '근접'으로 본다
+BUY_NEAR_HI = 1.02  # 매수가 상단 +2%까지는 '근접'으로 본다
+BUY_RR_FULL = 4.0   # 손익비 만점 기준(4.0 이상이면 100점)
 CHART_BARS = 180    # 상세 차트 일봉 수
 TF_LIMIT = {"day": CHART_BARS, "week": 156, "month": 120, "year": 15}
 
 app = Flask(__name__)
+# 한글을 \uXXXX로 풀어 쓰지 않는다 — /api/load 응답이 64KB 아래로 들어오게(약 22% 절감)
+app.json.ensure_ascii = False
 
 
 # ------------------------------------------------------- web / PWA (정적 화면)
@@ -382,6 +388,165 @@ def status_fields(managed, suspended, row=None):
             "status": status, "warn": warn}
 
 
+def buy_zone(price, lo, hi):
+    """현재가가 추천 매수가 구간에 대해 어디 있는지 → (상태, 괴리율%).
+
+    괴리율은 구간 위·안이면 상단(buy_high) 대비, 구간 아래면 하단(buy_low) 대비 %다.
+
+    in_zone: buy_low ~ buy_high 안 · near: 하단 -1.5% ~ 상단 +2% 안 · 그 밖은 None
+    """
+    if not price or not lo or not hi or hi <= 0 or lo <= 0:
+        return None, None
+    price, lo, hi = float(price), float(lo), float(hi)
+    if lo <= price <= hi:                                   # 구간 안 — 상단 대비 깊이
+        return "in_zone", round((price - hi) / hi * 100.0, 2)
+    if price > hi:                                          # 구간 위 — 상단 대비 괴리율
+        if price <= hi * BUY_NEAR_HI:
+            return "near", round((price - hi) / hi * 100.0, 2)
+        return None, None
+    if price >= lo * BUY_NEAR_LO:                           # 구간 아래 — 하단 대비 괴리율
+        return "near", round((price - lo) / lo * 100.0, 2)
+    return None, None
+
+
+def zone_label(zone, dist):
+    """카드 배지 문구 — ✅ 매수가 도달 / 매수가 +0.8% 근접 / 매수가 하단 -0.5%"""
+    if zone == "in_zone":
+        return "✅ 매수가 도달"
+    d = float(dist or 0)
+    if d >= 0:
+        return "매수가 +%.1f%% 근접" % d
+    return "매수가 하단 %.1f%%" % d
+
+
+def buy_quality(score, rr, flow):
+    """'제일 괜찮은 종목' 순위 — 종합점수 60% + 손익비 25% + 수급 15%(각 100점 환산)."""
+    rr_s = 0.0 if rr is None else max(0.0, min(100.0, float(rr) / BUY_RR_FULL * 100.0))
+    flow_s = 55.0 if flow is None else max(0.0, min(100.0, float(flow)))
+    return (float(score or 0) * 0.6) + (rr_s * 0.25) + (flow_s * 0.15)
+
+
+def blocked_codes(conn):
+    """관리종목·거래정지·투자경고 — 매수가 도달 목록에서 빼는 종목."""
+    try:
+        return {r["code"] for r in conn.execute(
+            "SELECT code FROM all_stocks WHERE COALESCE(excluded,0)<>0 "
+            "OR COALESCE(is_managed,0)<>0 OR COALESCE(is_suspended,0)<>0")}
+    except sqlite3.Error:
+        return set()
+
+
+def _simple_card(code, name, market, price, chg, score, lo, hi, target, stop, rr, exp):
+    """analysis에 없는(진행 중 추천만 있는) 종목의 카드 — 화면에 쓰는 필드만."""
+    return {"code": code, "name": name, "market": market or "", "ind": "",
+            "price": price, "chg": chg, "score": score,
+            "buy_lo": lo, "buy_hi": hi, "target": target, "exp": exp,
+            "stop": stop, "rr": rr,
+            "stance": ("적극 분할 매수" if (score or 0) >= 75 else
+                       "분할 매수" if (score or 0) >= 66 else
+                       "눌림 대기" if (score or 0) >= 55 else "관망"),
+            "summary": "",
+            "mtf_score": None, "mtf_badge": "", "su": [], "an": None, "mlp_p": None}
+
+
+def buy_ready(conn, items, n=BUY_READY_N):
+    """추천 매수가에 도달(없으면 근접)한 종목 TOP n — 점수·손익비·수급 종합 순.
+
+    매수가 구간은 진행 중인 추천(recommendation_history.pending)을 먼저 쓰고,
+    없으면 analysis 시나리오의 매수 구간(buy_lo~buy_hi)을 쓴다.
+    관리종목·거래정지·투자경고 종목은 뺀다.
+    """
+    by_code = {a["code"]: a for _, a in items}
+    px = {}
+    try:
+        for r in conn.execute("SELECT code,price,change_pct,market FROM all_stocks"):
+            px[r["code"]] = r
+    except sqlite3.Error:
+        px = {}
+    blocked = blocked_codes(conn)
+
+    cand = {}
+    # 1순위 재료: 진행 중인 추천 — 추천 당시 제시한 매수가 구간
+    try:
+        pend = conn.execute(
+            "SELECT code,name,rec_price,buy_low,buy_high,target_price,stop_price,score "
+            "FROM recommendation_history WHERE status='pending' "
+            "ORDER BY rec_date DESC, score DESC").fetchall()
+    except sqlite3.Error:
+        pend = []
+    for r in pend:
+        code = r["code"]
+        if code in cand or code in blocked or not r["buy_low"] or not r["buy_high"]:
+            continue
+        a = by_code.get(code)
+        row = px.get(code)
+        price = (a or {}).get("price") or (row["price"] if row is not None else None)
+        if not price:
+            continue
+        chg = (a or {}).get("change_pct")
+        if chg is None and row is not None:
+            chg = row["change_pct"]
+        # 손익비·기대수익은 시나리오와 같은 기준(매수 구간 중간값 진입)으로 계산한다
+        lo, hi = float(r["buy_low"]), float(r["buy_high"])
+        entry = (lo + hi) / 2.0
+        tgt, stp = r["target_price"], r["stop_price"]
+        cand[code] = {
+            "code": code, "name": r["name"] or code,
+            "price": price, "chg": chg, "score": r["score"],
+            "lo": r["buy_low"], "hi": r["buy_high"],
+            "target": tgt, "stop": stp,
+            "rr": (round((float(tgt) - entry) / (entry - float(stp)), 2)
+                   if (tgt and stp and entry > float(stp)) else None),
+            "exp": round((float(tgt) / entry - 1) * 100.0, 1) if tgt else None,
+            "flow": ((a or {}).get("scores") or {}).get("flow"), "src": "rec"}
+
+    # 2순위 재료: 분석된 종목의 시나리오 매수 구간
+    for _, a in items:
+        code = a["code"]
+        if code in cand or code in blocked:
+            continue
+        sc = a.get("scenario") or {}
+        cand[code] = {
+            "code": code, "name": a["name"],
+            "price": a["price"], "chg": a.get("change_pct"), "score": a["score"],
+            "lo": sc.get("buy_lo"), "hi": sc.get("buy_hi"),
+            "target": sc.get("target1"), "stop": sc.get("stop"),
+            "rr": sc.get("rr"), "flow": (a.get("scores") or {}).get("flow"), "src": "sc"}
+
+    picked = []
+    for c in cand.values():
+        zone, dist = buy_zone(c["price"], c["lo"], c["hi"])
+        if not zone:
+            continue
+        c.setdefault("exp", None)
+        c["zone"], c["dist"] = zone, dist
+        c["q"] = buy_quality(c["score"], c["rr"], c["flow"])
+        picked.append(c)
+    # 정확 도달 우선 → 종합 점수 → 매수가에 가까운 순
+    picked.sort(key=lambda c: (0 if c["zone"] == "in_zone" else 1,
+                               -c["q"], abs(c["dist"] or 0)))
+
+    out = []
+    for c in picked[:n]:
+        a = by_code.get(c["code"])
+        card = (analyst.pick_fields(a) if a else _simple_card(
+            c["code"], c["name"],
+            px[c["code"]]["market"] if c["code"] in px else "",
+            c["price"], c["chg"], c["score"], c["lo"], c["hi"],
+            c["target"], c["stop"], c["rr"], c["exp"]))
+        if c["src"] == "rec":
+            # 배지가 가리키는 '추천 매수가'와 카드에 적히는 매수 구간을 일치시킨다
+            card = dict(card)
+            card.update({"buy_lo": c["lo"], "buy_hi": c["hi"],
+                         "target": c["target"], "stop": c["stop"],
+                         "rr": c["rr"], "exp": c["exp"]})
+        out.append({"code": c["code"], "zone": c["zone"], "dist": c["dist"],
+                    "label": zone_label(c["zone"], c["dist"]),
+                    "q": round(c["q"], 1), "flow": c["flow"], "src": c["src"],
+                    "card": card})
+    return out
+
+
 # --------------------------------------------------------------------- load
 @app.get("/api/load")
 def load():
@@ -472,6 +637,23 @@ def load():
                     budget[0] -= 1
                 setup_out[key].append(code)
         setup_lists = setup_out
+
+        # 🎯 추천 매수가에 도달한(·근접한) 종목 TOP 10 — 카드도 함께 실어 준다
+        try:
+            buy = buy_ready(conn, items)
+        except (sqlite3.Error, ValueError):
+            buy = []
+        lists["buy_ready"] = []
+        buy_cards = {}          # 추천 이력의 매수가 구간을 그대로 보여 줘야 하는 카드(같은 종목이면 따로)
+        for rank, b in enumerate(buy, 1):
+            card = b.pop("card")
+            if b["src"] == "rec":
+                buy_cards[b["code"]] = card
+            if b["code"] not in cards:           # 이미 실린 카드는 다시 담지 않는다(64KB 유지)
+                cards[b["code"]] = card
+            b["rank"] = rank
+            lists["buy_ready"].append(b)
+
         # sector_map은 cards에 포함된 종목만 유지해 초기 페이로드를 64KB 미만으로 유지
         sector_map = {k: [c for c in v if c in cards] for k, v in sector_map.items()}
         sector_map = {k: v for k, v in sector_map.items() if v}
@@ -495,6 +677,7 @@ def load():
             intraday=intra,
             sector_map=sector_map,
             lists=dict(lists, **{"setups": setup_lists}),
+            buy_cards=buy_cards,
             stocks=cards,
             mlp_info=mlp_summary(conn),
             rec_stats=rec_stats(conn),
