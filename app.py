@@ -644,13 +644,14 @@ def load():
         except (sqlite3.Error, ValueError):
             buy = []
         lists["buy_ready"] = []
-        buy_cards = {}          # 추천 이력의 매수가 구간을 그대로 보여 줘야 하는 카드(같은 종목이면 따로)
+        buy_cards = {}          # 매수 구간이 카드와 달라 따로 보여 줘야 하는 카드(64KB 유지)
         for rank, b in enumerate(buy, 1):
             card = b.pop("card")
-            if b["src"] == "rec":
-                buy_cards[b["code"]] = card
-            if b["code"] not in cards:           # 이미 실린 카드는 다시 담지 않는다(64KB 유지)
+            cur = cards.get(b["code"])
+            if cur is None:                      # 이미 실린 카드는 다시 담지 않는다
                 cards[b["code"]] = card
+            elif (cur.get("buy_lo"), cur.get("buy_hi")) != (card["buy_lo"], card["buy_hi"]):
+                buy_cards[b["code"]] = card      # 추천 당시 매수가가 지금 시나리오와 다른 종목
             b["rank"] = rank
             lists["buy_ready"].append(b)
 
