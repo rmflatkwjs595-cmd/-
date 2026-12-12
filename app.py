@@ -837,6 +837,8 @@ def stock(code):
                 a.update(status_fields(managed, suspended, row))
                 if model:
                     a["mlp"] = dict(a.get("mlp") or {}, model=ml_model.public_info(model))
+                # 저장된 리포트만으로 단기·중장기 목표가와 새 ANALYST NOTE를 즉시 계산한다
+                a.update(analyst.compute_targets_and_note(a))
                 return jsonify(report=a, bars=candles["day"], ma=mas["day"],
                                candles_day=candles["day"], candles_week=candles["week"],
                                candles_month=candles["month"], candles_year=candles["year"],
@@ -849,6 +851,7 @@ def stock(code):
         return jsonify(error="not_found",
                        message="해당 종목의 데이터를 가져오지 못했습니다."), 404
     a, day, week, month = live
+    a.update(analyst.compute_targets_and_note(a))         # 라이브 분석도 같은 규칙의 목표가·노트
     candles, mas = tf_payload(day, week, month)
     return jsonify(report=a, bars=candles["day"], ma=mas["day"],
                    candles_day=candles["day"], candles_week=candles["week"],

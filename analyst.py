@@ -2036,6 +2036,294 @@ def _comment(stock, close, wave, buffett, lynch, oneil, flow, news, sc, tech, mt
     return " ".join(bits)
 
 
+# ----------------------------------------- 종합 판단 · 단기/중장기 목표가 노트
+def is_us_market(market):
+    """시장 이름이 한글(코스피·코스닥)이 아니면 미국 시장으로 보고 달러로 표기한다."""
+    m = (market or "").strip()
+    return bool(m) and all(ord(ch) < 128 for ch in m)
+
+
+def _target_money(v, us):
+    """목표가 표기: 한국은 원화 정수, 미국은 달러 소수 2자리(1달러 미만 4자리)."""
+    if v is None:
+        return "-"
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return "-"
+    if us:
+        return ("$" + format(f, ",.2f")) if abs(f) >= 1 else ("$" + format(f, ",.4f"))
+    return format(int(round(f)), ",") + "원"
+
+
+def compute_targets_and_note(a):
+    """차트·수급·대가기법·뉴스·과거 유사패턴을 종합해 단기·중장기 목표가와 ANALYST NOTE를 만든다.
+
+    저장된 리포트(dict a)만으로 계산하므로, DB에 있는 기존 종목과 라이브 분석(신규상장주·
+    전종목 검색)이 DB를 다시 크롤링하지 않고도 같은 규칙의 새 목표가·해설을 받는다.
+    반환: {"comment", "note_summary", "note_paras", "short_target", "mid_target"}
+    """
+    a = a or {}
+    try:
+        close = float(a.get("price") or 0)
+    except (TypeError, ValueError):
+        close = 0.0
+    if close <= 0:
+        return {}
+    us = is_us_market(a.get("market"))
+    name = a.get("name") or a.get("code") or ""
+
+    def numv(v, d=0.0):
+        try:
+            f = float(v)
+            return f if f == f else d
+        except (TypeError, ValueError):
+            return d
+
+    def fm(v):
+        return _target_money(v, us)
+
+    def rp(v, mode="nearest"):
+        if v is None:
+            return None
+        return tick_round(float(v), mode) if us else int(tick_round(float(v), mode))
+
+    def pt(word, pair):
+        """받침에 맞는 조사만 돌려준다('은/는', ('으로', '로'))."""
+        return josa(word or "", pair)[len(word or ""):]
+
+    sc = a.get("scenario") or {}
+    chart = a.get("chart") or {}
+    sig = a.get("signals") or {}
+    mtf = a.get("mtf") or {}
+    wave = a.get("wave") or {}
+    news = a.get("news") or {}
+    cons = news.get("consensus") or {}
+    analog = a.get("analog") or {}
+    masters = a.get("masters") or {}
+    flow = a.get("flow") or {}
+    score = numv(a.get("score"), 50.0)
+
+    entry = numv(sc.get("entry"), close)
+    stop = numv(sc.get("stop")) or None
+    base1 = numv(sc.get("target1")) or close * 1.05
+    buy_lo, buy_hi = sc.get("buy_lo"), sc.get("buy_hi")
+    stance = sc.get("stance") or "-"
+    rr = numv(sc.get("rr"))
+    risk = (entry - stop) if (stop and entry > stop) else None
+
+    # ---------------------------------------------- 단기 목표가 (1~4주)
+    floor = close * 1.05
+    if score >= 75:
+        cap_pct = 1.20
+    elif score >= 66:
+        cap_pct = 1.18
+    elif score >= 60:
+        cap_pct = 1.15
+    elif score >= 55:
+        cap_pct = 1.12
+    else:
+        cap_pct = 1.10
+    cap = close * cap_pct
+
+    parts = [(base1, 0.45, "기존 목표가 " + fm(base1))]
+    res = sorted(numv(r.get("price")) for r in (chart.get("resistances") or [])
+                 if numv(r.get("price")) > 0)
+    need = (entry + 1.5 * risk) if risk else base1 * 0.97
+    pick = None
+    for p in res:
+        if close * 1.03 <= p <= close * 1.18 and p >= need:
+            pick = p
+            break
+    if pick is None:
+        for p in res:
+            if close * 1.03 <= p <= close * 1.18:
+                pick = p
+                break
+    if pick:
+        pick_rr = ((pick - entry) / risk) if risk else None
+        parts.append((pick, 0.30, "단기 저항 %s%s" % (
+            fm(pick), "" if pick_rr is None else " (손익비 %.2f)" % pick_rr)))
+
+    boll = sig.get("boll") or {}
+    bu = numv(boll.get("upper"))
+    if close < bu <= close * 1.18:
+        parts.append((bu, 0.15, "볼린저 상단 " + fm(bu)))
+
+    apct = numv((sig.get("atr") or {}).get("pct"))
+    if apct > 0:
+        move = min(close * (1 + apct * 2 / 100.0), close * 1.18)
+        if move > close * 1.02:
+            parts.append((move, 0.10, "ATR %.1f%%의 2배 변동폭 %s" % (apct, fm(move))))
+
+    wsum = sum(w for _, w, _ in parts) or 1.0
+    short_raw = sum(v * w for v, w, _ in parts) / wsum
+    short_val = min(max(short_raw, floor), cap)
+    if risk:
+        short_val = max(short_val, min(entry + 1.3 * risk, cap))
+    short_val = rp(short_val)
+    if short_val < rp(floor, "up"):
+        short_val = rp(floor, "up")
+
+    basis_short = [lab for _, _, lab in parts]
+    kw_short = ["목표가"]
+    if pick:
+        kw_short.append("저항")
+    if close < bu <= close * 1.18:
+        kw_short.append("볼린저")
+    if apct > 0:
+        kw_short.append("ATR")
+    brief_short = "·".join(kw_short) + " 종합"
+    if short_raw < floor:
+        basis_short.append("현재가 +5% 하한 적용")
+    elif short_raw > cap:
+        basis_short.append("종합 점수 %d점 기준 상한 %+.0f%% 적용" % (
+            int(round(score)), (cap_pct - 1) * 100))
+    short_pct = (short_val / close - 1) * 100.0
+
+    # ---------------------------------------------- 중장기 목표가 (3~6개월+)
+    ms = [numv((masters.get(k) or {}).get("score")) for k in ("buffett", "lynch", "oneil")]
+    ms = [x for x in ms if x > 0]
+    mavg = (sum(ms) / len(ms)) if ms else 50.0
+    mtf_s = numv(mtf.get("score"), 50.0) or 50.0
+    qual = 0.55 * mtf_s + 0.45 * mavg
+    growth = max(0.0, min(1.0, (qual - 40.0) / 60.0))
+    mult = 1.08 + 0.34 * growth
+    core = close * mult
+    mp = [(core, 0.50, "정합성 %d점·대가 평균 %d점 기준 추세 연장 %+.0f%%" % (
+        int(round(mtf_s)), int(round(mavg)), (mult - 1) * 100))]
+
+    struct = []
+    for f in (wave.get("fib") or {}).get("ext") or []:
+        p = numv(f.get("price"))
+        if p > 0:
+            struct.append((p, "피보나치 확장 %s" % f.get("ratio")))
+    h52 = numv(chart.get("high52"))
+    if h52 > 0:
+        struct.append((h52, "52주 고점"))
+    for r in chart.get("resistances") or []:
+        p = numv(r.get("price"))
+        if p > 0:
+            struct.append((p, "저항"))
+    above = sorted([(p, lab) for p, lab in struct if short_val * 1.05 <= p <= close * 1.70])
+    if above:
+        p, lab = above[0]
+        mp.append((p, 0.25, "%s %s" % (lab, fm(p))))
+
+    ct = numv(cons.get("target"))
+    cons_txt = ""
+    if ct > close * 1.02:
+        used = ct
+        hard_cap = min(close * 1.50, core * 1.25)
+        if ct > hard_cap:
+            used = hard_cap
+            cons_txt = ("컨센서스 목표가 %s%s 현재가 대비 %+.1f%%로 괴리가 커서 %s%s 낮춰 참고했습니다"
+                        % (fm(ct), pt(fm(ct), "은는"), (ct / close - 1) * 100.0,
+                           fm(used), pt(fm(used), ("으로", "로"))))
+        else:
+            cons_txt = "컨센서스 목표가 %s(%+.1f%%)와 방향이 같습니다" % (
+                fm(ct), (ct / close - 1) * 100.0)
+        mp.append((used * 0.9, 0.15, "컨센서스 %s%s" % (
+            fm(ct), " (괴리 조정)" if used != ct else "")))
+
+    an_n = int(round(numv(analog.get("n"))))
+    an_d = None
+    for key in ("median", "avg"):
+        v = (analog.get(key) or {}).get("d20")
+        if v is not None:
+            an_d = numv(v, None)
+            break
+    an_txt = ""
+    if an_d is not None and an_d > 0 and an_n:
+        ap = close * (1 + min(an_d, 20.0) / 100.0)
+        if ap >= short_val * 1.05:
+            mp.append((ap, 0.10, "유사패턴 %d건 D+20 중앙 %+.1f%%" % (an_n, an_d)))
+        else:
+            an_txt = ("과거 유사 패턴 %d건은 D+20 중앙값이 %+.1f%%로 단기 목표를 넘지 못해 "
+                      "중장기 목표에는 반영하지 않았습니다" % (an_n, an_d))
+
+    wsum2 = sum(w for _, w, _ in mp) or 1.0
+    mid_raw = sum(v * w for v, w, _ in mp) / wsum2
+    mid_floor = short_val * 1.08
+    mid_cap = max(min(close * 1.65, core * 1.35), mid_floor)
+    mid_val = rp(min(max(mid_raw, mid_floor), mid_cap))
+    if mid_val < rp(short_val * 1.05, "up"):
+        mid_val = rp(short_val * 1.05, "up")
+    mid_pct = (mid_val / close - 1) * 100.0
+    basis_mid = [lab for _, _, lab in mp]
+    kw_mid = ["정합성", "대가"]
+    if above:
+        kw_mid.append("피보" if "피보" in above[0][1] else ("52주 고점" if "52주" in above[0][1] else "저항"))
+    if ct > close * 1.02:
+        kw_mid.append("컨센서스")
+    if len(mp) > 3:
+        kw_mid.append("유사패턴")
+    brief_mid = "·".join(kw_mid) + " 종합"
+
+    # ---------------------------------------------- ANALYST NOTE 문단
+    b = masters.get("buffett") or {}
+    l = masters.get("lynch") or {}
+    o = masters.get("oneil") or {}
+    best = max((("버핏", numv(b.get("score"))), ("린치", numv(l.get("score"))),
+                ("오닐", numv(o.get("score")))), key=lambda x: x[1])
+    wave_label = wave.get("label") or "추세 판단"
+    p1 = "%s 현재 %s, %s 구간입니다. 일·주·월·년봉 정합성 %d점(%s), 차트 %d점(%s)입니다." % (
+        josa(name, "은는"), fm(close), wave_label,
+        int(round(mtf_s)), mtf.get("grade") or "-",
+        int(round(numv(chart.get("score")))), chart.get("grade") or "-")
+    verdict = (chart.get("verdict") or "").strip()
+    if verdict:
+        p1 += " " + (verdict if verdict[-1] in ".!?" else verdict + ".")
+    p1 += (" 대가 기법은 버핏 %d · 린치 %d · 오닐 %d점이고, 가장 강한 축은 %s %d점입니다."
+           % (int(round(numv(b.get("score")))), int(round(numv(l.get("score")))),
+              int(round(numv(o.get("score")))), best[0], int(round(best[1]))))
+    flow_txt = (flow.get("verdict") or "").strip()
+    news_txt = (news.get("words") or "").strip()
+    if flow_txt:
+        p1 += " 수급은 " + (flow_txt if flow_txt[-1] in ".!?" else flow_txt + "입니다.")
+    if news_txt:
+        p1 += " 뉴스·공시는 " + (news_txt if news_txt[-1] in ".!?" else news_txt + "입니다.")
+
+    p2 = "이를 종합해 단기(1~4주) 목표가는 %s(현재가 %+.1f%%)%s 봅니다 — %s." % (
+        fm(short_val), short_pct, pt(fm(short_val) + ")", ("으로", "로")), " · ".join(basis_short[:3]))
+    p2 += " 중장기(3~6개월) 목표가는 %s(현재가 %+.1f%%)입니다 — %s." % (
+        fm(mid_val), mid_pct, " · ".join(basis_mid[:3]))
+    if cons_txt:
+        p2 += " " + cons_txt
+        if not cons_txt.endswith("."):
+            p2 += "."
+    if an_txt:
+        p2 += " " + an_txt + "."
+
+    p3 = "매수 구간 %s~%s, 손절 %s 기준 손익비 %.2f로 지금은 '%s' 의견입니다." % (
+        fm(buy_lo), fm(buy_hi), fm(stop), rr, stance)
+    p3 += " 단기 목표가에 닿으면 분할로 이익을 챙기고, 손절가를 이탈하면 정리하는 규칙을 함께 두세요."
+
+    paras = [p1, p2, p3]
+    text = " ".join(paras)
+    return {
+        "comment": text,
+        "note_summary": text,
+        "note_paras": paras,
+        "short_target": {
+            "label": "단기 목표가", "horizon": "1~4주",
+            "price": short_val, "pct": round(short_pct, 1),
+            "basis": " · ".join(basis_short[:3]), "basis_items": basis_short,
+            "basis_brief": brief_short,
+            "from_now": round((short_val / close - 1) * 100.0, 1),
+        },
+        "mid_target": {
+            "label": "중장기 목표가", "horizon": "3~6개월+",
+            "price": mid_val, "pct": round(mid_pct, 1),
+            "basis": " · ".join(basis_mid[:3]), "basis_items": basis_mid,
+            "basis_brief": brief_mid,
+            "from_now": round((mid_val / close - 1) * 100.0, 1),
+            "consensus": (ct if ct else None),
+            "consensus_pct": (round((ct / close - 1) * 100.0, 1) if ct else None),
+        },
+    }
+
+
 def _setup_scores(a):
     """pick_fields용: [바닥 반등, 상승 직전, 돌파, 눌림목] 점수."""
     sc = (a.get("setups") or {}).get("scores") or {}

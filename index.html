@@ -186,11 +186,14 @@
             overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
   .sec-h .c{grid-column:2; grid-row:1; font-size:12px; color:var(--dim);
             font-variant-numeric:tabular-nums; white-space:nowrap}
-  .fchips{display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:6px; margin:0 0 12px}
+  .fchips{display:flex; flex-wrap:nowrap; gap:6px; margin:0 0 12px; min-width:0;
+          overflow-x:auto; overflow-y:hidden; -webkit-overflow-scrolling:touch;
+          scrollbar-width:none; -ms-overflow-style:none; padding-bottom:2px}
+  .fchips::-webkit-scrollbar{display:none}
   .fchips[hidden]{display:none}
-  .fchip{height:32px; border-radius:11px; background:var(--card); border:1px solid var(--line);
-         font-size:11.5px; font-weight:700; color:var(--muted); min-width:0; padding:0 4px;
-         white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
+  .fchip{flex:0 0 auto; height:32px; border-radius:11px; background:var(--card);
+         border:1px solid var(--line); font-size:11.5px; font-weight:700;
+         color:var(--muted); min-width:0; padding:0 12px; white-space:nowrap;
          box-shadow:var(--shadow-sm)}
   .fchip.on{background:var(--accent); border-color:var(--accent); color:#fff;
             box-shadow:0 3px 10px rgba(49,130,246,.24)}
@@ -268,7 +271,7 @@
   .star svg{width:19px; height:19px}
 
   /* ---------------- 🎯 매수가 도달 TOP 10 ---------------- */
-  .fchip.bry{grid-column:span 2; border-color:var(--gold-line); background:var(--accent-bg);
+  .fchip.bry{border-color:var(--gold-line); background:var(--accent-bg);
              color:var(--accent); font-weight:800}
   .fchip.bry.on{background:var(--accent); border-color:var(--accent); color:#fff}
   .br-rk{display:inline-flex; align-items:center; justify-content:center; min-width:26px;
@@ -530,8 +533,8 @@
   .setups{display:grid; grid-template-columns:repeat(4,1fr); gap:6px; padding:4px 16px 8px}
   .setup{border-radius:var(--r3); background:var(--card2); padding:10px 6px 9px;
          text-align:center; min-width:0}
-  .setup .l{font-size:10.5px; color:var(--muted); white-space:nowrap; overflow:hidden;
-            text-overflow:ellipsis}
+  .setup .l{font-size:10.5px; font-weight:700; color:var(--ink2); white-space:nowrap;
+            overflow:hidden; text-overflow:ellipsis}
   .setup .v{font-size:18px; font-weight:800; color:var(--ink); letter-spacing:-.05em;
             font-variant-numeric:tabular-nums; margin-top:2px}
   .setup .b{height:4px; border-radius:2px; background:var(--line); margin-top:5px; overflow:hidden}
@@ -540,6 +543,8 @@
   .setup.on .v{color:var(--accent)}
   .setup.on .b{background:#cfe3ff}
   .setup.on .b i{background:var(--accent)}
+  :root[data-theme="dark"] .setup .l{color:var(--ink)}
+  :root[data-theme="dark"] .setup.on .l{color:var(--accent2)}
   .tiny{font-size:11px; color:var(--dim); padding:0 16px 12px; line-height:1.6}
   .an-grid{display:grid; grid-template-columns:repeat(3,1fr); gap:6px; padding:4px 16px 10px}
   .an-cell{background:var(--card2); border-radius:var(--r3); padding:10px 10px 11px; min-width:0}
@@ -680,6 +685,23 @@
       background:var(--accent-bg); font-size:12.5px; line-height:1.6; color:var(--ink)}
   .pb .who{font-size:10px; letter-spacing:.08em; color:var(--accent); font-weight:800;
            margin-bottom:4px}
+  .pb.note .who{margin-bottom:8px}
+  .ntgs{display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:7px; margin:0 0 11px}
+  .ntg{min-width:0; background:var(--card); border:1px solid var(--line);
+       border-radius:10px; padding:8px 10px 9px}
+  .ntg-h{display:flex; align-items:baseline; gap:5px; min-width:0}
+  .ntg-h .lb{font-size:10.5px; font-weight:800; color:var(--ink2); letter-spacing:-.01em;
+             white-space:nowrap; overflow:hidden; text-overflow:ellipsis}
+  .ntg-h .hz{flex:0 0 auto; font-size:9.5px; font-weight:600; color:var(--dim); white-space:nowrap}
+  .ntg-v{display:flex; align-items:baseline; gap:5px; flex-wrap:wrap; margin-top:3px;
+         font-size:15px; font-weight:800; letter-spacing:-.04em; color:var(--ink);
+         font-variant-numeric:tabular-nums}
+  .ntg-v em{font-style:normal; font-size:11px; font-weight:700; color:var(--ink2)}
+  .ntg-v b{font-size:11px; font-weight:800}
+  .ntg-b{margin-top:4px; font-size:10px; line-height:1.45; color:var(--dim);
+         display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden}
+  .pb.note p{margin:0 0 8px; font-size:12.5px; line-height:1.68; color:var(--ink)}
+  .pb.note p:last-child{margin-bottom:0}
 
   .memo{width:100%; min-height:84px; resize:vertical; border:1px solid var(--line);
         border-radius:var(--r3); background:var(--card); color:var(--ink);
@@ -873,7 +895,8 @@
     #list>.panel,#list>.banner,#list>.cross,#list>.tl,#list>.foot-note,
     #list>.empty-box,#list>.sec-intro,#list>.sec-h,#list>.warnbox,#list>.list-full{
       grid-column:1/-1}
-    .fchips{grid-template-columns:repeat(8,minmax(0,1fr))}
+    .fchips{display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:8px;
+            overflow-x:visible; padding-bottom:0}
     .c-nm .n{font-size:19px}
     .c-hero .v{font-size:25px}
     .c-sum{font-size:13.5px}
@@ -971,8 +994,8 @@
   </div>
   <div class="sec-h"><h2 id="sec-title">오늘의 추천 종목</h2><div class="d" id="sec-desc"></div><div class="c" id="sec-c"></div></div>
   <div class="fchips" id="fchips" hidden>
-    <button class="fchip bry" data-style="buy_ready">🎯 매수가 도달 TOP10</button>
     <button class="fchip on" data-style="all">전체</button>
+    <button class="fchip bry" data-style="buy_ready">🎯 매수가 도달 TOP10</button>
     <button class="fchip" data-style="bounce">🔁 바닥 반등</button>
     <button class="fchip" data-style="pre_rally">🚀 상승 직전</button>
     <button class="fchip" data-style="breakout">📈 돌파 매매</button>
@@ -1398,7 +1421,7 @@
   };
   var STYLE_INFO={
     buy_ready:{t:"🎯 매수가 도달 TOP 10",
-               d:"추천 매수가 구간에 들어왔거나 근접한 종목 — 점수·손익비·수급 종합 순"},
+               d:"매수가 도달·근접 중 점수·수급 상위 10종목"},
     all:{t:"기법 전체", d:"차트·타점·대가기법·수급 신호를 모두 훑은 종목"},
     bounce:{t:"바닥 반등", d:"저점권에서 과매도 탈출·거래량 유입이 겹친 종목"},
     pre_rally:{t:"상승 직전", d:"이평·볼린저 압축에 거래량 고갈 — 상승 준비 구간"},
@@ -1619,8 +1642,7 @@
             '<span class="v">'+won(c.price)+unit+'</span>'+
             '<span class="sub '+cls(c.chg)+'">'+pct(c.chg)+'</span></div>'+
           '<div class="hcol r"><span class="lb">추천 매수가</span>'+
-            '<span class="v br-rg">'+won(c.buy_lo)+' ~ '+won(c.buy_hi)+'</span>'+
-            '<span class="sub">현재가가 구간 '+(inz?"안":(dist>0?"위":"아래"))+'</span></div>'+
+            '<span class="v br-rg">'+won(c.buy_lo)+' ~ '+won(c.buy_hi)+'</span></div>'+
         '</div>'+
         '<div class="trade">'+
           '<div class="tc tgt"><div class="k">목표가</div><div class="v up">'+won(c.target)+'</div>'+
@@ -1934,7 +1956,7 @@
   }
 
   var SUBS=[
-    {k:"mtf",  e:"🧭", x:"멀티봉"},
+    {k:"mtf",  e:"🧭", x:"차트 의견"},
     {k:"mw",   e:"🏛️", x:"대가·파동"},
     {k:"flow", e:"💰", x:"수급·뉴스"},
     {k:"pat",  e:"🧪", x:"지표·패턴"},
@@ -2188,9 +2210,32 @@
     return out;
   }
 
+  /* --- ANALYST NOTE: 단기·중장기 목표가 요약 + 종합 의견 문단 --- */
+  function tgtBadgeHTML(t){
+    if(!t || t.price==null) return "";
+    var p=num(t.price), pc=num(t.pct);
+    return '<div class="ntg">'+
+      '<div class="ntg-h"><span class="lb">'+esc(t.label||"")+'</span>'+
+        '<span class="hz">'+esc(t.horizon||"")+'</span></div>'+
+      '<div class="ntg-v">'+won(p)+(CUR?'<em>'+CUR+'</em>':'')+
+        '<b class="'+cls(pc)+'">'+sgn(pc)+fix(pc,1)+'%</b></div>'+
+      (t.basis_brief||t.basis?'<div class="ntg-b">'+esc(t.basis_brief||t.basis)+'</div>':'')+
+    '</div>';
+  }
+  function noteHTML(a){
+    var s=a.short_target, m=a.mid_target;
+    if(!a.comment && !s && !m) return "";
+    var out='<div class="pb note"><div class="who">ANALYST NOTE</div>';
+    if(s||m) out+='<div class="ntgs">'+tgtBadgeHTML(s)+tgtBadgeHTML(m)+'</div>';
+    var ps=(a.note_paras&&a.note_paras.length)?a.note_paras:(a.comment?[a.comment]:[]);
+    out+=ps.map(function(t){ return '<p>'+esc(t)+'</p>'; }).join("");
+    out+='</div>';
+    return out;
+  }
+
   function subMTF(a){
     var out="";
-    if(a.comment) out+='<div class="pb"><div class="who">ANALYST NOTE</div>'+esc(a.comment)+'</div>';
+    out+=noteHTML(a);
 
     var mtf=a.mtf||{};
     if((mtf.frames||[]).length){
