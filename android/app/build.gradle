@@ -10,6 +10,34 @@ if (!(appUrl ==~ /^https?:\/\/.+/)) {
     throw new GradleException("APP_URL은 http(s)://로 시작하는 주소여야 합니다: ${appUrl}")
 }
 
+// 디버그 서명 키. user.home에 의존하지 않도록 프로젝트 안 keystore/에 두고, 없으면 자동 생성한다.
+// (커밋하지 않으며 .gitignore에 들어 있다)
+def debugKeystore = new File(rootDir, "keystore/debug.keystore")
+
+tasks.register("ensureDebugKeystore") {
+    outputs.file(debugKeystore)
+    doLast {
+        if (debugKeystore.exists()) return
+        debugKeystore.parentFile.mkdirs()
+        def keytool = new File(System.getProperty("java.home"), "bin/keytool")
+        def cmd = [keytool.absolutePath, "-genkeypair",
+                   "-keystore", debugKeystore.absolutePath,
+                   "-storetype", "PKCS12",
+                   "-storepass", "android", "-keypass", "android",
+                   "-alias", "androiddebugkey", "-keyalg", "RSA", "-keysize", "2048",
+                   "-validity", "10000", "-dname", "CN=Android Debug,O=Android,C=US"]
+        def proc = new ProcessBuilder(cmd).redirectErrorStream(true).start()
+        proc.inputStream.eachLine { println it }
+        if (proc.waitFor() != 0) {
+            throw new GradleException("디버그 키스토어 생성에 실패했습니다: ${debugKeystore}")
+        }
+    }
+}
+
+tasks.configureEach { task ->
+    if (task.name == "preBuild") task.dependsOn("ensureDebugKeystore")
+}
+
 android {
     namespace 'com.doyoung.stockanalyst'
     compileSdk 34
@@ -32,9 +60,19 @@ android {
         targetCompatibility JavaVersion.VERSION_17
     }
 
+    signingConfigs {
+        debug {
+            storeFile debugKeystore
+            storePassword "android"
+            keyAlias "androiddebugkey"
+            keyPassword "android"
+        }
+    }
+
     buildTypes {
         debug {
             minifyEnabled false
+            signingConfig signingConfigs.debug
         }
         release {
             minifyEnabled false
