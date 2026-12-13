@@ -203,7 +203,59 @@ def _ensure_seeded(conn):
         pass
 
 
+_BUNDLE_SYNCED = False
+
+
+def _parse_iso_ts(val):
+    if not val:
+        return None
+    try:
+        from datetime import datetime
+        return datetime.fromisoformat(str(val).replace("Z", "+00:00"))
+    except Exception:
+        return None
+
+
+def _sync_bundle_db_if_newer():
+    """함께 쓰기 격리 DATA_DIR 환경에서도 번들 analyst.db가 더 최신이면 자동 교체한다."""
+    global _BUNDLE_SYNCED
+    if _BUNDLE_SYNCED:
+        return
+    _BUNDLE_SYNCED = True
+    bundle_db = os.path.join(HERE, "analyst.db")
+    if not os.path.exists(bundle_db):
+        return
+    if os.path.abspath(bundle_db) == os.path.abspath(DB_PATH):
+        return
+    try:
+        import shutil
+        if not os.path.exists(DB_PATH):
+            os.makedirs(DATA_DIR, exist_ok=True)
+            tmp_dst = DB_PATH + ".bundle.tmp"
+            shutil.copy2(bundle_db, tmp_dst)
+            os.replace(tmp_dst, DB_PATH)
+            return
+
+        def _read_scan_time(path):
+            c = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=2)
+            try:
+                r = c.execute("SELECT v FROM meta WHERE k='scan_time'").fetchone()
+                return _parse_iso_ts(r[0]) if r else None
+            finally:
+                c.close()
+
+        t_bundle = _read_scan_time(bundle_db)
+        t_data = _read_scan_time(DB_PATH)
+        if t_bundle and (t_data is None or t_bundle > t_data):
+            tmp_dst = DB_PATH + ".bundle.tmp"
+            shutil.copy2(bundle_db, tmp_dst)
+            os.replace(tmp_dst, DB_PATH)
+    except Exception:                                       # noqa: BLE001
+        pass
+
+
 def db():
+    _sync_bundle_db_if_newer()
     if not os.path.exists(DB_PATH):
         return None
     conn = sqlite3.connect(DB_PATH, timeout=10)
