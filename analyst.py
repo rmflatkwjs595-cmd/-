@@ -2634,11 +2634,10 @@ def compute_targets_and_note(a):
     # ---------------------------------------------- ⚡ 당일 단타 목표가 (당일)
     day = compute_day_target(a)
 
-    # ---------------------------------------------- 제리 생각 요약 리포트
+    # ---------------------------------------------- 제리 애널리스트 리포트 (투자의견 · 투자포인트 · 전략)
     rsi_v = numv((sig.get("rsi") or {}).get("value"), 50.0)
     flow_s = numv(flow.get("score"), 50.0)
     news_s = numv(news.get("score"), 50.0)
-    flow_txt = (flow.get("verdict") or "").strip()
     news_txt = (news.get("words") or "").strip()
     hit_pos = [str(x).strip() for x in (news.get("hit_pos") or []) if str(x).strip()]
     hit_neg = [str(x).strip() for x in (news.get("hit_neg") or []) if str(x).strip()]
@@ -2665,7 +2664,7 @@ def compute_targets_and_note(a):
         for it in (news.get("items") or [])[:6]:
             t = str(it.get("title") or "").strip()
             if t and any(k.lower() in t.lower() for k in hit_pos):
-                pos_bits.append("'" + _clean_t(t, 30) + "' 이슈")
+                pos_bits.append("'" + _clean_t(t, 30) + "'")
                 break
     if hit_pos and len(pos_bits) < 2:
         pos_bits.append("'%s' 모멘텀" % ", ".join(hit_pos[:2]))
@@ -2690,93 +2689,104 @@ def compute_targets_and_note(a):
     )
     rw = (rise or {}).get("rise_window") or ""
 
+    if score >= 68:
+        rating = "매수(BUY)"
+    elif score >= 58:
+        rating = "Trading Buy(분할 매수)"
+    elif score >= 45:
+        rating = "중립(HOLD)"
+    else:
+        rating = "비중축소(매도 우위)"
+
+    # 1문단: 투자의견 + 현재 주가 위치 및 타이밍 판단
     if buy_lo and buy_hi and buy_lo <= close <= buy_hi:
-        p1 = "지금 가격(%s)은 제가 잡아 둔 매수 구간(%s~%s) 안에 딱 들어와 있어서, 분할로 담아 보기 부담이 적은 자리예요." % (
+        pos_view = "현재 주가(%s)는 적정 매수 밴드(%s~%s) 내에 진입해 있어 밸류에이션·가격 부담이 제한적인 구간입니다." % (
             fm(close), fm(buy_lo), fm(buy_hi))
     elif buy_hi and close > buy_hi:
         gap = (close / buy_hi - 1) * 100.0
-        p1 = "지금 가격(%s)은 매수 구간(%s~%s)보다 %.1f%% 위에 떠 있어서, 추격 매수보다는 눌림을 기다리는 편이 훨씬 유리해 보여요." % (
+        pos_view = "현재 주가(%s)는 권장 매수 밴드(%s~%s) 상단을 %.1f%% 상회하고 있어 추격 매수보다 조정 시 분할 접근이 유효합니다." % (
             fm(close), fm(buy_lo), fm(buy_hi), gap)
     elif buy_lo and close < buy_lo:
-        p1 = "지금 가격(%s)은 기준 매수 구간 아래로 내려와 있어, 성급히 잡기보다 바닥 지지와 반등 신호 확인이 먼저 필요한 구간입니다." % fm(close)
+        pos_view = "현재 주가(%s)는 기준 매수 밴드 하단을 이탈한 상태로, 바닥 지지력 및 추세 전환 확인 이후 진입을 권고합니다." % fm(close)
     else:
-        p1 = "현재 %s 기준에서 단기 흐름과 수급 균형을 살펴보고 있는 자리입니다." % fm(close)
+        pos_view = "현재 %s 기준에서 단기 수급 및 가격 균형을 점검하는 구간입니다." % fm(close)
 
+    p1 = "[투자의견: %s] %s" % (rating, pos_view)
     if rw and "관망" not in rw and "조정" not in rw:
-        p1 += " 전체 흐름상 %s 쪽에 무게를 두고 보고 있어요." % rw
+        p1 += " 단기 모멘텀 및 수급 흐름을 감안할 때 '%s' 시나리오가 유력한 것으로 판단됩니다." % rw
     else:
-        p1 += " 아직은 방향이 확실히 꺾여 올라오는 자리가 아니라 서두르지 않고 지켜보는 쪽입니다."
+        p1 += " 현재 시점에서는 방향성 확인 전까지 보수적 관망 스탠스를 유지합니다."
 
-    pros = []
+    # 2문단: 핵심 투자 포인트 & 리스크 요인
+    points = []
     if flow_s >= 65:
-        pros.append("외국인·기관 수급이 든든하게 받쳐 주고 있고" if not us else "매수세가 탄탄하게 유입되고 있고")
+        points.append("외국인·기관의 동반 순매수 유입으로 하방 경직성이 확보되어 있으며" if not us else "기관·시장 매수세 유입으로 하방 경직성이 확보되어 있으며")
     elif flow_s >= 55:
-        pros.append("수급 흐름이 나쁘지 않고" if not us else "매수 흐름이 양호하고")
+        points.append("양호한 수급 유입이 주가 지지 기반 역할을 하고 있으며" if not us else "매수세 유입이 주가 지지 기반 역할을 하고 있으며")
     if pos_bits:
-        pros.append("재료 면에서도 %s 흐름이 살아 있습니다" % " · ".join(pos_bits[:2]))
+        points.append("재료 측면에서도 %s 등 실질적인 모멘텀이 확인됩니다" % " · ".join(pos_bits[:2]))
     elif news_s >= 60:
-        pros.append("뉴스·공시 분위기가 우호적이라 모멘텀이 살아 있습니다")
+        points.append("우호적인 뉴스·공시 흐름이 실적 및 업황 기대감을 뒷받침하고 있습니다")
     elif su_best_v >= 65:
-        pros.append("자리 자체가 %s 패턴이라 위쪽 시도가 나올 여지가 있어요" % su_best_k)
+        points.append("기술적으로 %s 구간에 위치해 단기 반등 탄력이 기대되는 자리입니다" % su_best_k)
     elif cons_txt:
-        pros.append(cons_txt)
+        points.append(cons_txt)
 
-    if not pros:
-        pros.append("큰 추세가 무너지진 않았지만 뚜렷한 촉매가 붙는지는 조금 더 봐야 하는 상태예요")
+    if not points:
+        points.append("기존 추세는 유지되고 있으나 주가를 강하게 견인할 신규 촉매 확인이 필요한 상태입니다")
 
-    risks = []
     if rsi_v >= 70:
-        risks.append("다만 단기 과열 구간이라 한 번 숨 고르기가 나올 수 있는 점은 꼭 감안해야 해요.")
+        risk_str = "리스크 요인으로는 단기 과열 구간 진입에 따른 차익 실현 매물 출회 가능성이 꼽힙니다."
     elif neg_bits or news_s <= 40:
         why_neg = ("(%s)" % neg_bits[0]) if neg_bits else ""
-        risks.append("다만 최근 뉴스 쪽에 경계할 만한 이슈%s가 섞여 있어 단기 흔들림은 열어두고 보시는 게 안전합니다." % why_neg)
+        risk_str = "리스크 요인으로는 최근 뉴스에 반영된 경계 이슈%s에 따른 단기 변동성 확대 가능성에 유의해야 합니다." % why_neg
     elif flow_s <= 42:
-        risks.append("다만 큰손 수급이 아직 강하게 붙지 않아 혼자 힘으로 치고 나가기엔 시간이 좀 필요해 보입니다.")
+        risk_str = "리스크 요인으로는 메이저 수급 부재로 인해 추세적 상승 전환까지 시간이 소요될 수 있다는 점입니다."
     elif apct >= 5.0:
-        risks.append("다만 일중 변동폭이 꽤 큰 편이라 추격 진입 시 흔들릴 위험은 주의하셔야 합니다.")
+        risk_str = "리스크 요인으로는 일중 높은 변동폭에 따른 단기 급등락 위험이 있어 추격 진입은 지양해야 합니다."
     else:
-        risks.append("당장 눈에 띄는 큰 악재는 없지만 장중 거래량이 실리는지는 확인하면서 따라가는 편이 좋습니다.")
+        risk_str = "특이 악재는 제한적이나 추세 지속을 위해 거래량 동반 여부를 지속 점검할 필요가 있습니다."
 
-    p2 = (" ".join(pros) if pros[-1].endswith((".", "요", "다")) else ", ".join(pros) + ".")
+    p2 = "[투자 포인트 및 리스크] " + (
+        " ".join(points) if points[-1].endswith((".", "다")) else ", ".join(points) + ".")
     if not p2.endswith("."):
         p2 += "."
-    p2 += " " + risks[0]
+    p2 += " " + risk_str
 
-    p3 = "정리하면 지금은 '%s' 의견이고, 스윙은 %s(%+.1f%%), 중장기는 %s(%+.1f%%)까지 보고 대응하시는 게 깔끔합니다." % (
-        stance, fm(short_val), short_pct, fm(mid_val), mid_pct)
-
-    # 단기 vs 중장기 보유 판단
+    # 3문단: 단기 vs 중장기 보유 판단 및 목표가·손절 전략
     short_reasons = []
     if flow_s >= 60:
-        short_reasons.append("수급이 들어와 있고" if not us else "단기 매수세가 살아 있고")
+        short_reasons.append("수급 유입과" if not us else "단기 매수세와")
     if su_best_v >= 65:
-        short_reasons.append("%s 자리라 반등 탄력을 노리기 좋아" % su_best_k)
-    if rw and "1일" in rw or "1~3일" in rw:
-        short_reasons.append("단기 시세가 붙을 타이밍이라")
+        short_reasons.append("%s 패턴 기반 반등 탄력이 유효해" % su_best_k)
+    if rw and ("1일" in rw or "1~3일" in rw):
+        short_reasons.append("단기 시세 분출 가능성이 높아")
 
     long_reasons = []
     if news_s >= 60 or any("증설" in x or "성장" in x or "다변화" in x or "확장" in x or "리포트" in x for x in pos_bits):
-        long_reasons.append("증설·실적·성장 모멘텀이 뒷받침되고")
+        long_reasons.append("실적·증설·성장 모멘텀이 견조하고")
     if ct > close * 1.08:
-        long_reasons.append("증권가 목표가(%s, %+.0f%%) 여력도 남아 있어" % (fm(ct), (ct / close - 1) * 100.0))
+        long_reasons.append("컨센서스 목표가(%s, %+.0f%%) 대비 상승 여력이 충분해" % (fm(ct), (ct / close - 1) * 100.0))
     if mtf_s >= 70 or mavg >= 60:
-        long_reasons.append("큰 추세와 펀더멘털 점수가 탄탄해서")
+        long_reasons.append("중장기 추세와 펀더멘털 안정성이 우수해")
 
     if short_reasons and long_reasons:
-        p3 += " 단기적으로는 %s 짧게 수익을 노려볼 만하고, 중장기로는 %s 길게 끌고 갈 명분도 충분한 회사예요." % (
+        horizon_view = "단기적으로는 %s 트레이딩 접근이 유효하며, 중장기적으로도 %s 보유 관점 유지가 가능합니다." % (
             " ".join(short_reasons[:2]), " ".join(long_reasons[:2]))
     elif short_reasons:
-        p3 += " 이 회사는 중장기 확신보다는 %s 스윙으로 짧게 치고 빠지는 쪽이 더 잘 맞습니다." % " ".join(short_reasons[:2])
+        horizon_view = "중장기 보유보다는 %s 단기 스윙 중심의 트레이딩 전략이 적합합니다." % " ".join(short_reasons[:2])
     elif long_reasons:
-        p3 += " 이 회사는 단기 급등 노림수보다는 %s 중장기로 호흡을 길게 잡고 모아 가는 쪽에 무게를 둡니다." % " ".join(long_reasons[:2])
+        horizon_view = "단기 등락에 일희일비하기보다 %s 중장기 분할 매집 관점으로 접근할 것을 권고합니다." % " ".join(long_reasons[:2])
     else:
-        p3 += " 지금은 단기·중장기 모두 확실한 신호가 나오기 전이라 무리한 비중 확대보다 관망이 나은 구간이에요."
+        horizon_view = "단기·중장기 모두 뚜렷한 방향성 시그널이 부족하므로 신규 진입보다는 관망 전략을 제시합니다."
 
+    p3 = "[목표가 및 대응 전략] 스윙(1~4주) 목표가 %s(%+.1f%%), 중장기(3~6개월) 목표가 %s(%+.1f%%)를 제시합니다. %s" % (
+        fm(short_val), short_pct, fm(mid_val), mid_pct, horizon_view)
     if day:
-        p3 += " 당일 단타는 %s(%+.1f%%) 목표에 %s 이탈 시 정리로 끊어 가시고, 스윙은 %s 이탈 시 손절 기준만 꼭 지켜 주세요." % (
+        p3 += " 장중 단타는 %s(%+.1f%%) 목표·%s 이탈 손절, 스윙은 %s 이탈 시 비중 축소 원칙을 준수하시기 바랍니다." % (
             fm(day["price"]), day["pct"], fm(day["stop"]), fm(stop))
     else:
-        p3 += " %s 이탈 시 손절하고 목표가 부근에서는 분할로 챙기는 규칙을 함께 두세요." % fm(stop)
+        p3 += " 손절선 %s 이탈 시 리스크 관리에 나서고, 목표가 도달 시 분할 익절 대응을 권고합니다." % fm(stop)
 
     paras = [p1, p2, p3]
     text = " ".join(paras)
