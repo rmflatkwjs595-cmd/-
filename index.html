@@ -2359,6 +2359,7 @@
   /* --- sub tab: 지표·패턴 --- */
   /* --- sub tab: 자가학습 신경망(MLP) — D+1·D+3·D+5·D+10 4구간 + 제리 예상 상승 시점 --- */
   function hnCls(m,h,p){
+    if(p==null) return "";
     var s=m['score_d'+h];
     if(s!=null) return num(s)>=53?"up":(num(s)<=47?"down":"");
     return nnCls(p);
