@@ -862,6 +862,17 @@ def log_mlp_horizons(model):
             k[1:], m.get("auc"), m.get("acc"), m.get("base")))
     print("    MLP 구간별 검증: " + " · ".join(bits))
     print("    MLP 보정(Platt): %s" % model.get("calib"))
+    c = model.get("cnn") or {}
+    if c:
+        ch = c.get("val_h") or {}
+        print("    1D CNN 구간별 검증: " + " · ".join(
+            "D+%s AUC %s" % (k[1:], (ch.get(k) or {}).get("auc"))
+            for k in ("d1", "d3", "d5", "d10")))
+        print("    1D CNN 안전장치: 비중 %s%% (%s) · 앙상블 D+5 AUC %s > MLP %s" % (
+            int(round(float(c.get("weight") or 0) * 100)),
+            "활성" if c.get("active") else "대기(MLP 100%)",
+            ((c.get("auc_ens") or {}).get("d5") or {}).get(str(c.get("weight"))),
+            (c.get("auc_mlp") or {}).get("d5")))
 
 
 def log_rise_mix(conn):

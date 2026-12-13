@@ -364,10 +364,16 @@ def mlp_summary(conn):
         return None
     val = m.get("val") or {}
     rec = m.get("rec") or {}
-    return {"n": m.get("n"), "acc": val.get("acc"), "auc": val.get("auc"),
+    c = m.get("cnn") or {}
+    info = {"n": m.get("n"), "acc": val.get("acc"), "auc": val.get("auc"),
             "top": [x.get("label") for x in (m.get("importance") or [])[:4]],
             "rec": {"n": rec.get("cases"), "w": rec.get("w")} if rec.get("cases") else None,
-            "at": m.get("trained_at")}
+            "at": m.get("trained_at"), "v": m.get("v")}
+    if c:
+        info["cnn"] = {"active": bool(c.get("active")),
+                      "w": c.get("weight"),
+                      "auc": (c.get("val") or {}).get("auc")}
+    return info
 
 
 # --------------------------------------------------- 추천 이력 · 복기 트래커

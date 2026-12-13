@@ -685,6 +685,27 @@
          font-variant-numeric:tabular-nums}
   .hn .r{font-size:10.5px; font-weight:700; margin-top:1px; font-variant-numeric:tabular-nums}
   .hn .r span{color:var(--muted); font-weight:600}
+  /* 🔍 두 모델 판단 비교 — 📊 MLP(요약 18지표) vs 🕯️ 1D CNN(20일 모양) */
+  .cmp-wrap{margin:2px 16px 8px}
+  .cmp-tt{font-size:10.5px; font-weight:800; color:var(--ink2); margin-bottom:5px}
+  .cmp2{display:grid; grid-template-columns:1fr 1fr; gap:6px}
+  .cmp{background:var(--card2); border:1px solid var(--line); border-radius:var(--r3);
+       padding:9px 10px; min-width:0}
+  .cmp.on{border-color:var(--gold-line); background:var(--accent-bg)}
+  .cmp .cmp-h{display:flex; align-items:baseline; gap:4px; font-size:10.5px;
+              white-space:nowrap; overflow:hidden}
+  .cmp .ck{font-weight:800; color:var(--ink)}
+  .cmp .cs{color:var(--muted); font-size:9.5px; overflow:hidden; text-overflow:ellipsis}
+  .cmp .cmp-sc{font-size:19px; font-weight:800; letter-spacing:-.04em; line-height:1.15;
+               margin-top:3px; font-variant-numeric:tabular-nums}
+  .cmp .cmp-sc em{font-size:10px; font-weight:700; color:var(--muted); font-style:normal;
+                  margin-left:1px}
+  .cmp .cmp-d{font-size:10.5px; color:var(--ink2); font-variant-numeric:tabular-nums;
+              margin-top:1px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis}
+  .cmp .cmp-d i{color:var(--muted); font-style:normal; font-size:9.5px}
+  .cmp .cmp-st{font-size:9.5px; font-weight:700; color:var(--muted); margin-top:3px;
+               white-space:nowrap; overflow:hidden; text-overflow:ellipsis}
+  .cmp.on .cmp-st{color:var(--accent2)}
   .rise-b{margin:4px 16px 8px; padding:10px 12px; border-radius:var(--r3);
           background:var(--accent-bg); border:1px solid var(--gold-line)}
   .rise-b.wait{background:var(--sunk); border-color:var(--line)}
@@ -2372,7 +2393,7 @@
     var hasP=(m.prob_up5!=null||m.prob_d5!=null);
     if(!hasP&&!win) return "";
     var mi=m.model||{};
-    var out='<div class="panel"><div class="p-hd"><span class="l">N</span><h3>🧠 자가학습 신경망(MLP) 예측</h3>'+
+    var out='<div class="panel"><div class="p-hd"><span class="l">N</span><h3>🧠 자가학습 신경망</h3>'+
       '<span class="r">'+(mi.acc==null?"가중치 학습됨":"검증 적중률 "+fix(mi.acc,0)+"%")+'</span></div>';
     if(win){
       var wt=(win.indexOf("관망")>=0||win.indexOf("조정")>=0);
@@ -2382,6 +2403,22 @@
         (why?'<div class="rb-r">'+esc(why)+'</div>':'')+'</div>';
     }
     if(hasP){
+      var cnn=m.cnn||{}, mo=m.mlp_only||{};
+      if((cnn&&(cnn.score!=null||cnn.hint))||mo.score!=null){
+        var cOn=!!cnn.active, cw=Math.round(num(cnn.weight)*100);
+        out+='<div class="cmp-wrap"><div class="cmp-tt">🔍 두 모델 판단 비교</div><div class="cmp2">'+
+          '<div class="cmp"><div class="cmp-h"><span class="ck">📊 MLP</span><span class="cs">요약 18지표</span></div>'+
+            '<div class="cmp-sc">'+(mo.score==null?"-":n(mo.score))+'<em>점</em></div>'+
+            '<div class="cmp-d">D+5 '+(mo.prob_d5==null?"-":n(mo.prob_d5)+"%")+
+              (mo.auc!=null?' <i>AUC '+fix(mo.auc,3)+'</i>':'')+'</div>'+
+            '<div class="cmp-st">'+(cOn?(100-(cw||30))+"% 반영":"100% 반영 · 기준")+'</div></div>'+
+          '<div class="cmp'+(cOn?" on":"")+'"><div class="cmp-h"><span class="ck">🕯️ 1D CNN</span><span class="cs">20일 모양</span></div>'+
+            '<div class="cmp-sc">'+(cnn.score==null?"-":n(cnn.score))+'<em>점</em></div>'+
+            '<div class="cmp-d">D+5 '+(cnn.prob_d5==null?"-":n(cnn.prob_d5)+"%")+
+              (cnn.auc!=null?' <i>AUC '+fix(cnn.auc,3)+'</i>':'')+'</div>'+
+            '<div class="cmp-st">'+(cOn?("비중 "+cw+"% 반영"):(cnn.score==null?"생략 · 참고값 없음":"안전장치 대기 · 0%"))+'</div></div>'+
+          '</div>'+(cnn.hint?'<div class="tiny" style="margin-top:5px">'+esc(cnn.hint)+'</div>':'')+'</div>';
+      }
       var hs=[[1,"prob_d1","ret_d1"],[3,"prob_d3","ret_d3"],
               [5,"prob_d5","ret_d5"],[10,"prob_d10","ret_d10"]];
       out+='<div class="hn-grid">'+hs.map(function(x){
@@ -2425,6 +2462,8 @@
       '으로 실제 역전파 학습한 신경망('+((mi.arch||[18,32,16,8]).join("→"))+')입니다. '+
       '차트 지표에 제리 판단·뉴스·재료 신호 2개를 더해 함께 학습했고, 종합 점수에 '+
       Math.round(num(m.weight||0.1)*100)+'% 가중으로 반영됩니다. '+
+      (cnn.active?('최근 20거래일 차트 모양을 보는 1D CNN을 비중 '+cw+'%로 앙상블했습니다. ')
+        :(cnn.score!=null?'20일 차트 모양 1D CNN은 안전장치(AUC) 기준 미달이라 참고값만 보여 줍니다. ':''))+
       'D+1·D+3·D+5·D+10 확률은 각 구간의 검증 상승 빈도로 보정했습니다. '+
       (top.length?'막대는 모델이 가장 크게 보는 지표 순위(1층 가중치 절대값 합 비중)입니다.':'')+'</div>';
     out+='</div>';

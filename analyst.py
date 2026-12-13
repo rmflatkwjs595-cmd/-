@@ -1951,6 +1951,11 @@ def rise_forecast(a):
             bits.append("D+5 상승확률 %d%%(평균 %d%%)" % (int(round(p)), int(round(float(bb)))))
     if best_s >= 55 and best_label:
         bits.append("%s %d점" % (best_label, int(round(best_s))))
+    # 1D CNN(20일 차트 모양)이 안전장치를 통과해 앙상블에 섞였을 때만 근거에 붙인다
+    cnn = mlp.get("cnn") or {}
+    if cnn.get("active") and cnn.get("score") is not None:
+        bits.append("차트 흐름 CNN %d점(비중 %d%%)" % (
+            int(round(float(cnn["score"]))), int(round(float(cnn.get("weight") or 0) * 100))))
     if flow_s is not None:
         if flow_s >= 55:
             bits.append("수급 %d점" % int(round(flow_s)))
@@ -1967,7 +1972,7 @@ def rise_forecast(a):
         5: "3~5일 안에 저항 돌파를 시도할 자리",
         10: "5~10일 걸쳐 중기 흐름을 이어갈 자리",
     }.get(chosen, "확률이 엇갈려 조정을 지켜볼 자리")
-    reason = "%s — %s입니다" % (" · ".join(bits[:4]), concl) if bits else concl + "입니다"
+    reason = "%s — %s입니다" % (" · ".join(bits[:5] if cnn.get("active") else bits[:4]), concl) if bits else concl + "입니다"
     return {
         "rise_window": win_label,
         "rise_days_est": days,

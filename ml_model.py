@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""순수 NumPy 다층 신경망(MLP) — 차트 창 기반 자동 가중치 학습 엔진.
+"""순수 NumPy 다층 신경망(MLP) + 경량 1D CNN 앙상블 — 차트 창 기반 자동 가중치 학습 엔진.
 
 설계 원칙
 ---------
@@ -12,12 +12,22 @@
 
 구조
 ----
-    Input(16) -> Dense(32, ReLU) -> Dense(16, ReLU) -> Output(8)
+  (1) MLP — 오늘 기준 요약 지표 18개
+    Input(18) -> Dense(32, ReLU) -> Dense(16, ReLU) -> Output(8)
     출력 1~4: D+1 · D+3 · D+5 · D+10 상승 확률(Sigmoid)
     출력 5~8: D+1 · D+3 · D+5 · D+10 기대수익률 %(Linear, 학습 시 1/10로 스케일)
     손실 = 4구간 (BCE + 0.5*MSE) 평균 + L2 weight decay,  optimizer = Adam
     마지막에 검증 구간 로짓으로 구간별 Platt 보정(sigmoid(a·z+b))을 맞춰
     확률을 실제 상승 빈도에 가깝게 조정
+  (2) 1D CNN — 최근 20거래일 봉의 '모양'(수익률·고저폭·몸통비율·거래량비·
+      5일선 이격·20일 위치 6채널)을 통째로 보는 가벼운 합성곱망
+    Input(20 x 6) -> Conv1D(k=3, 10ch) -> ReLU -> GlobalAvg+MaxPool -> Dense(16)
+    -> Output(8, MLP와 같은 4확률 + 4기대수익률). 순수 NumPy(im2col) 구현이라
+    512MB 서버에서도 학습 10~25초·추론 수 ms로 끝난다.
+  (3) 앙상블 — 검증셋에서 CNN 단독 D+5 AUC가 안전선(0.515)을 넘고 앙상블 AUC가
+      MLP 단독보다 실제로 좋을 때만 CNN 비중(0.20~0.35)을 싣는다. 기준 미달이면
+      cnn_weight=0.0으로 떨어져 MLP 100%가 그대로 쓰이고, CNN 점수는 참고용으로만
+      화면에 남는다(안전장치).
 
 피처(16개, 전부 스케일 없는 수치로 표준화)
     5·20·60일 수익률 / 5·20·60·112·224일선 이격도 / 20일선 기울기 /
@@ -36,7 +46,7 @@ import json
 import time
 
 META_KEY = "mlp_model"
-VERSION = 4
+VERSION = 5
 REPLAY_WEIGHT = 3.0     # 채점이 끝난 실전 추천(목표 달성·손절 이탈) 표본의 학습 가중치
 
 # (키, 화면 표기) — 순서가 곧 입력 차원 순서다. 학습·추론이 같은 순서를 쓴다.
@@ -80,6 +90,25 @@ LR = 2e-3
 WD = 1e-2             # L2 weight decay(검증 손실 기준으로 고른 값)
 W_RET = 0.5           # 회귀 손실 가중
 SEED = 42
+
+# --------------------------------------------- 1D CNN(차트 모양) 설정
+WIN = 20              # 입력 시퀀스 길이(거래일 봉)
+SEQ_CH = 6            # 채널: 일간수익률·고저폭·몸통비율·거래량로그비·5일선이격·20일 위치
+SEQ_NAMES = ("ret1", "range", "body", "volr", "dev5", "pos20")
+SEQ_LABELS = {"ret1": "일간 수익률", "range": "고저 변동폭", "body": "캔들 몸통",
+              "volr": "거래량 비율", "dev5": "5일선 이격", "pos20": "20일 위치"}
+CNN_F = 10            # Conv1D 필터 수
+CNN_K = 3             # 커널 크기
+CNN_D = 16            # Dense 은닉 유닛
+CNN_EPOCHS = 30
+CNN_BATCH = 256
+CNN_LR = 2e-3
+CNN_WD = 2e-3         # L2(과적합 방지)
+CNN_DROP = 0.20       # 드롭아웃(과적합 방지)
+CNN_CLIP = 4.0        # 표준화 시퀀스 값 상한
+CNN_MIN_AUC = 0.515   # 안전장치: 검증 D+5 AUC가 이보다 낮으면 CNN 비중 0
+CNN_WEIGHTS = (0.20, 0.25, 0.30, 0.35)   # 앙상블에서 시도할 CNN 비중
+CNN_MIN_GAIN = 0.001  # 앙상블 AUC가 MLP 단독보다 이만큼은 좋아야 실제 반영
 
 
 def _np():
@@ -170,6 +199,19 @@ def _pct_rank(x, look):
             continue
         out[i] = float((win <= x[i]).sum()) / float(look) * 100.0
     return out
+
+
+def _roll_minmax(x, w):
+    """각 값이 직전 w개(초반은 있는 만큼) 구간에서 갖는 최소·최대."""
+    np = _np()
+    n = len(x)
+    lo = np.empty(n)
+    hi = np.empty(n)
+    for i in range(n):
+        win = x[max(0, i - w + 1):i + 1]
+        lo[i] = win.min()
+        hi[i] = win.max()
+    return lo, hi
 
 
 # ------------------------------------------------------- 제리·재료 신호 피처
@@ -338,6 +380,58 @@ def feature_vector(bars, news=None, disclosures=None, research=None,
     return X[-1]
 
 
+# ------------------------------------------------------------- 시퀀스 행렬(CNN)
+def sequence_matrix(bars):
+    """일봉 → (n, WIN, SEQ_CH) 시퀀스 행렬 + 유효 마스크. 학습·추론 공용.
+
+    i행은 i번째 봉까지의 최근 WIN거래일 흐름이며, 앞쪽이 모자란 행은 0으로 패딩하고
+    마스크를 False로 둔다. 채널은 모두 '무차원'으로 줄여 종목·시장이 달라도 같은 척도다.
+      ret1  일간 수익률 %(/4, ±12%에서 자름)   — 오늘 얼마나 움직였나
+      range (고가−저가)/종가 %(/5)           — 하루 변동폭
+      body  (종가−시가)/(고가−저가)          — 양봉·음봉의 세기(-1~+1)
+      volr  log((거래량+1)/(20일 평균+1))     — 거래량이 터졌나·마르렀나
+      dev5  (종가/5일선−1)%(/5)            — 짧은 이평에서 얼마나 떨어졌나
+      pos20 (종가−20일 최저)/(20일 최고−최저)*2−1 — 20일 박스 안 어디(-1~+1)
+    """
+    np = _np()
+    n = len(bars)
+    if n < 1:
+        return None, None
+    o = np.array([float(b.get("o") or 0) for b in bars], dtype=float)
+    h = np.array([float(b.get("h") or 0) for b in bars], dtype=float)
+    l = np.array([float(b.get("l") or 0) for b in bars], dtype=float)
+    c = np.array([float(b.get("c") or 0) for b in bars], dtype=float)
+    v = np.array([float(b.get("v") or 0) for b in bars], dtype=float)
+    eps = 1e-9
+    prev = np.concatenate([c[:1], c[:-1]])
+    with np.errstate(divide="ignore", invalid="ignore"):
+        ret1 = np.clip((c / np.maximum(np.abs(prev), eps) - 1.0) * 100.0, -12.0, 12.0) / 4.0
+        rng = np.clip((h - l) / np.maximum(c, eps) * 100.0, 0.0, 20.0) / 5.0
+        body = np.clip((c - o) / np.maximum(h - l, eps), -1.0, 1.0)
+        v20 = _sma(v, 20)
+        volr = np.log((v + 1.0) / np.maximum(np.where(np.isfinite(v20), v20, v) + 1.0, 1.0))
+        volr = np.clip(np.where(np.isfinite(volr), volr, 0.0), -1.5, 1.5)
+        ma5 = _sma(c, 5)
+        dev5 = np.where(np.isfinite(ma5),
+                        np.clip((c / np.maximum(ma5, eps) - 1.0) * 100.0, -15.0, 15.0) / 5.0, 0.0)
+        lo20, hi20 = _roll_minmax(l, 20)
+        hi_l, _ = _roll_minmax(h, 20)
+        hi20 = np.maximum(hi20, hi_l)
+        pos20 = np.where(hi20 - lo20 > eps,
+                         (c - lo20) / np.maximum(hi20 - lo20, eps) * 2.0 - 1.0, 0.0)
+    M = np.column_stack([ret1, rng, body, volr, dev5, pos20]).astype("float32")
+    M[~np.isfinite(M)] = 0.0
+    out = np.zeros((n, WIN, SEQ_CH), dtype="float32")
+    for i in range(n):
+        s = i - WIN + 1
+        if s >= 0:
+            out[i] = M[s:i + 1]
+        else:
+            out[i, -s:] = M[:i + 1]
+    ok = np.arange(n) >= WIN - 1
+    return out, ok
+
+
 # ------------------------------------------------------------------ 데이터셋
 def _safe_rows(conn, sql, code):
     """테이블이 없는 구버전 DB에서도 학습이 멈추지 않게."""
@@ -374,14 +468,16 @@ def _jerry_val(score):
 
 
 def build_dataset(conn, log=None):
-    """analyst.db 일봉 → (X, 상승 라벨 (n,4), 수익률 (n,4), 날짜, 종목코드, 종목 수).
+    """analyst.db 일봉 → (X, 상승 라벨 (n,4), 수익률 (n,4), 날짜, 종목코드, 종목 수, 시퀀스).
 
     라벨 열 순서는 HORIZONS(D+1·D+3·D+5·D+10)와 같다. D+10 라벨이 있는 구간만 쓴다.
+    시퀀스(마지막)는 1D CNN 입력 — X와 같은 행 순서·같은 표본이라 두 모델을 같은
+    훈련/검증 분할로 비교할 수 있다.
     """
     np = _np()
     cols = "date,open,high,low,close,volume"
     codes = [r[0] for r in conn.execute("SELECT code FROM stocks ORDER BY code").fetchall()]
-    Xs, yups, yrets, dates, d_codes = [], [], [], [], []
+    Xs, yups, yrets, dates, d_codes, seqs = [], [], [], [], [], []
     used = 0
     for code in codes:
         rows = conn.execute("SELECT %s FROM bars WHERE code=? ORDER BY date" % cols,
@@ -410,6 +506,10 @@ def build_dataset(conn, log=None):
         base = np.maximum(c[idx], 1e-9)
         up = np.column_stack([(c[idx + h] > c[idx]).astype(float) for h in HORIZONS])
         ret = np.column_stack([(c[idx + h] / base - 1.0) * 100.0 for h in HORIZONS])
+        seq, sok = sequence_matrix(bars)
+        if seq is None:
+            continue
+        seqs.append(seq[idx])
         Xs.append(X)
         yups.append(up)
         yrets.append(ret)
@@ -417,11 +517,12 @@ def build_dataset(conn, log=None):
         d_codes.extend([code] * len(idx))
         used += 1
     if not Xs:
-        return None, None, None, None, None, 0
+        return None, None, None, None, None, 0, None
     X = np.vstack(Xs)
     y_up = np.concatenate(yups)
     y_ret = np.concatenate(yrets)
-    return X, y_up, y_ret, dates, d_codes, used
+    seq = np.concatenate(seqs)
+    return X, y_up, y_ret, dates, d_codes, used, seq
 
 
 def replay_weight_map(conn):
@@ -604,13 +705,282 @@ def _metrics(P, X, y_up, y_ret, calib=None):
     return out
 
 
+# --------------------------------------------------------- 1D CNN(경량, 순수 NumPy)
+def _cnn_init(np, rng):
+    kc = CNN_K * SEQ_CH
+    return {
+        "K": rng.normal(0.0, (2.0 / kc) ** 0.5, (kc, CNN_F)),
+        "kb": np.zeros(CNN_F),
+        "D": rng.normal(0.0, (2.0 / (2 * CNN_F)) ** 0.5, (2 * CNN_F, CNN_D)),
+        "db": np.zeros(CNN_D),
+        "O": rng.normal(0.0, 0.05, (CNN_D, 2 * N_H)),
+        "ob": np.zeros(2 * N_H),
+    }
+
+
+def _im2col(X):
+    """(N, T, C) → (N, T-K+1, K*C) — stride 1, padding 없음."""
+    np = _np()
+    N, T, C = X.shape
+    L = T - CNN_K + 1
+    cols = np.empty((N, L, CNN_K * C), dtype=X.dtype)
+    for t in range(CNN_K):
+        cols[:, :, t * C:(t + 1) * C] = X[:, t:t + L, :]
+    return cols
+
+
+def _cnn_forward(P, X, drop=None):
+    """합성곱 → ReLU → GlobalAvg/MaxPool → Dense → 출력 8개까지 한 번에.
+
+    drop은 학습 때만 넘기는 드롭아웃 마스크(은닉 유닛). 추론 때는 None.
+    """
+    np = _np()
+    N = X.shape[0]
+    cols = _im2col(X)
+    z = cols @ P["K"] + P["kb"]                 # (N, L, F)
+    a = np.maximum(z, 0.0)
+    avg = a.mean(axis=1)                        # (N, F)
+    arg = a.argmax(axis=1)                      # (N, F)
+    mx = np.take_along_axis(a, arg[:, None, :], axis=1)[:, 0, :]
+    h = np.concatenate([avg, mx], axis=1)       # (N, 2F)
+    zd = h @ P["D"] + P["db"]
+    hd = np.maximum(zd, 0.0)
+    if drop is not None:
+        hd = hd * drop
+    zo = hd @ P["O"] + P["ob"]
+    return cols, z, a, arg, avg, h, zd, hd, zo
+
+
+def _cnn_losses(P, X, y_up, y_ret, w=None, drop=None):
+    np = _np()
+    _, _, _, _, _, _, _, _, zo = _cnn_forward(P, X, drop)
+    p = _sigmoid(zo[:, :N_H])
+    bce_i = -(y_up * np.log(p + 1e-9) + (1.0 - y_up) * np.log(1.0 - p + 1e-9))
+    mse_i = (zo[:, N_H:] - y_ret / RET_SCALE) ** 2
+    if w is None:
+        bce = float(np.mean(bce_i))
+        mse = float(np.mean(mse_i))
+    else:
+        ws = float(np.sum(w)) or 1.0
+        bce = float(np.sum(bce_i * w[:, None]) / ws)
+        mse = float(np.sum(mse_i * w[:, None]) / ws)
+    l2 = CNN_WD * (float(np.sum(P["K"] ** 2)) + float(np.sum(P["D"] ** 2))
+                   + float(np.sum(P["O"] ** 2)))
+    return bce + W_RET * mse + l2
+
+
+def _cnn_grads(P, X, y_up, y_ret, w=None, drop=None):
+    np = _np()
+    N = X.shape[0]
+    if w is None:
+        w = np.ones(N)
+    ws = float(np.sum(w)) or 1.0
+    cols, z, a, arg, avg, h, zd, hd, zo = _cnn_forward(P, X, drop)
+    p = _sigmoid(zo[:, :N_H])
+    wc = (w / ws)[:, None]
+    dzo = np.empty_like(zo)
+    dzo[:, :N_H] = (p - y_up) * wc
+    dzo[:, N_H:] = W_RET * 2.0 * (zo[:, N_H:] - y_ret / RET_SCALE) * wc
+    G = {}
+    G["O"] = hd.T @ dzo + 2.0 * CNN_WD * P["O"]
+    G["ob"] = dzo.sum(axis=0)
+    dhd = (dzo @ P["O"].T) * (zd > 0)
+    if drop is not None:
+        dhd = dhd * drop
+    G["D"] = h.T @ dhd + 2.0 * CNN_WD * P["D"]
+    G["db"] = dhd.sum(axis=0)
+    dh = dhd @ P["D"].T
+    F = CNN_F
+    L = z.shape[1]
+    da = np.zeros_like(a)
+    da += (dh[:, :F] / float(L))[:, None, :]                    # 평균 풀링
+    np.put_along_axis(da, arg[:, None, :], dh[:, F:][:, None, :], axis=1)   # 최대 풀링
+    dz = da * (z > 0)
+    G["K"] = cols.reshape(-1, CNN_K * SEQ_CH).T @ dz.reshape(-1, F) + 2.0 * CNN_WD * P["K"]
+    G["kb"] = dz.sum(axis=(0, 1))
+    return G
+
+
+def _cnn_train(np, Str, ytr, rtr, wtr, Sv, yv, rv, log=None, epochs=None):
+    """1D CNN 학습 — L2·드롭아웃·조기 종료로 과적합을 막는다. (P, hist, epoch) 반환."""
+    say = log or (lambda *a: None)
+    epochs = int(epochs or CNN_EPOCHS)
+    rng = np.random.default_rng(SEED + 1)
+    P = _cnn_init(np, rng)
+    M = {k: np.zeros_like(v) for k, v in P.items()}
+    Vv = {k: np.zeros_like(v) for k, v in P.items()}
+    best = {k: v.copy() for k, v in P.items()}
+    best_val = float("inf")
+    patience = 0
+    hist = []
+    step = 0
+    ep_used = 0
+    for ep in range(1, epochs + 1):
+        ep_used = ep
+        order = rng.permutation(len(Str))
+        for s in range(0, len(Str), CNN_BATCH):
+            ix = order[s:s + CNN_BATCH]
+            drop = (rng.random((len(ix), CNN_D)) > CNN_DROP) / (1.0 - CNN_DROP)
+            G = _cnn_grads(P, Str[ix], ytr[ix], rtr[ix], wtr[ix], drop=drop)
+            step += 1
+            for k in P:
+                M[k] = 0.9 * M[k] + 0.1 * G[k]
+                Vv[k] = 0.999 * Vv[k] + 0.001 * (G[k] * G[k])
+                mh = M[k] / (1.0 - 0.9 ** step)
+                vh = Vv[k] / (1.0 - 0.999 ** step)
+                P[k] -= CNN_LR * mh / (np.sqrt(vh) + 1e-8)
+        va_loss = _cnn_losses(P, Sv, yv, rv)
+        hist.append(round(float(va_loss), 4))
+        if va_loss < best_val - 1e-5:
+            best_val = va_loss
+            best = {k: v.copy() for k, v in P.items()}
+            patience = 0
+        else:
+            patience += 1
+        if ep % 6 == 0 or ep == epochs:
+            say("    CNN epoch %02d/%d  val %.4f" % (ep, epochs, va_loss))
+        if patience >= 6:
+            say("    CNN 조기 종료 (epoch %d, val 손실 개선 정체)" % ep)
+            break
+    return best, hist, ep_used
+
+
+def _cnn_logits(P, S):
+    _, _, _, _, _, _, _, _, zo = _cnn_forward(P, S)
+    return zo
+
+
+def _cnn_metrics(P, S, y_up, y_ret, calib=None):
+    """CNN 단독 구간별 검증 지표(MLP의 _metrics와 같은 키)."""
+    np = _np()
+    if S is None or not len(S):
+        return {}
+    zo = _cnn_logits(P, S)
+    cal = list(calib or [(1.0, 0.0)] * N_H)
+    per = {}
+    for k, h in enumerate(HORIZONS):
+        a, b = cal[k] if k < len(cal) else (1.0, 0.0)
+        p = _sigmoid(a * zo[:, k] + b)
+        ret = zo[:, N_H + k] * RET_SCALE
+        yk, rk = y_up[:, k], y_ret[:, k]
+        per["d%d" % h] = {
+            "acc": round(float(((p > 0.5) == (yk > 0.5)).mean()) * 100.0, 1),
+            "auc": round(_auc(yk, zo[:, k]) or 0.0, 3),
+            "rmse": round(float(np.sqrt(np.mean((ret - rk) ** 2))), 2),
+            "base": round(float(yk.mean() * 100.0), 1),
+            "pred_up": round(float((p > 0.5).mean() * 100.0), 1),
+            "n": int(len(S)),
+        }
+    if not per:
+        return {}
+    out = dict(per.get("d5") or list(per.values())[-1])
+    out["h"] = per
+    return out
+
+
+def _blend_probs(p_mlp, p_cnn, w):
+    """두 모델의 보정된 확률을 비중대로 섞는다(0~1)."""
+    return (1.0 - w) * p_mlp + w * p_cnn
+
+
+def _val_probs(calib, z, drop=0):
+    """로짓 (n,4) → Platt 보정된 확률 행렬 (n,4)."""
+    np = _np()
+    cols = []
+    for k in range(N_H):
+        a, b = calib[k] if k < len(calib) else (1.0, 0.0)
+        cols.append(_sigmoid(a * z[:, k] + b))
+    return np.column_stack(cols)
+
+
+def _train_cnn_block(np, Str, ytr, rtr, wtr, Sv, yv, rv, p_mlp_val=None,
+                     y_val=None, base_h=None, say=None):
+    """시퀀스로 CNN을 학습하고, 안전장치(AUC 게이트)를 거쳐 저장용 dict를 만든다.
+
+    반환 dict에는 가중치(base64)·시퀀스 표준화·Platt 보정·검증 AUC와
+    최종 반영 비중(weight)·활성 여부(active)가 들어간다. 표본이 모자라면 None.
+    """
+    say = say or (lambda *a: None)
+    if Str is None or Sv is None or len(Str) < 400 or len(Sv) < 100:
+        say("    CNN 학습 건너뜀: 시퀀스 표본 부족 (train %s / val %s)" %
+            (0 if Str is None else len(Str), 0 if Sv is None else len(Sv)))
+        return None
+    t0 = time.time()
+    # 채널별 표준화 — 훈련 구간 통계만 쓰고, 값은 ±CNN_CLIP으로 자른다
+    flat = Str.reshape(-1, SEQ_CH)
+    mu = flat.mean(axis=0)
+    sd = flat.std(axis=0)
+    sd[sd < 1e-6] = 1.0
+    Str = np.clip((Str - mu) / sd, -CNN_CLIP, CNN_CLIP)
+    Sv = np.clip((Sv - mu) / sd, -CNN_CLIP, CNN_CLIP)
+
+    P, hist, ep_used = _cnn_train(np, Str, ytr, rtr, wtr, Sv, yv, rv, log=say)
+    z_val = _cnn_logits(P, Sv)
+    ccalib = [_fit_platt(z_val[:, k], yv[:, k]) for k in range(N_H)]
+    cn_m = _cnn_metrics(P, Sv, yv, rv, ccalib)
+    ch = cn_m.get("h") or {}
+    p_cnn_val = _val_probs(ccalib, z_val)
+
+    # ---- 안전장치: MLP 단독 / CNN 단독 / 앙상블 검증 AUC를 같은 검증셋에서 비교
+    z_mlp = None
+    if p_mlp_val is None or y_val is None:
+        return None
+    auc_mlp, auc_cnn, auc_ens = {}, {}, {}
+    for k, h in enumerate(HORIZONS):
+        yk = y_val[:, k]
+        auc_mlp[h] = _auc(yk, p_mlp_val[:, k]) or 0.0
+        auc_cnn[h] = _auc(yk, p_cnn_val[:, k]) or 0.0
+        auc_ens[h] = {w: (_auc(yk, _blend_probs(p_mlp_val[:, k], p_cnn_val[:, k], w)) or 0.0)
+                      for w in CNN_WEIGHTS}
+    # CNN 단독 D+5 AUC가 안전선을 넘고, 앙상블이 MLP 단독보다 실제로 나을 때만 싣는다
+    weight, active = 0.0, False
+    if auc_cnn.get(5, 0.0) >= CNN_MIN_AUC:
+        e5 = auc_ens.get(5) or {}
+        best_auc = max(e5.values()) if e5 else 0.0
+        # 최고점과 사실상 같은(0.0005 이내) 앙상블 중 '가장 작은 비중'을 고른다 —
+        # 아래 CNN에 힘을 덜 실어 주는 쪽이 안전하다
+        cand = [w for w in CNN_WEIGHTS if e5.get(w, 0.0) >= best_auc - 0.0005]
+        best_w = min(cand) if cand else max(CNN_WEIGHTS, key=lambda w: e5.get(w, 0.0))
+        if e5.get(best_w, 0.0) > auc_mlp.get(5, 0.0) + CNN_MIN_GAIN:
+            weight, active = float(best_w), True
+    say("    CNN 검증: D+5 AUC %.3f (MLP %.3f · 앙상블 %s) → CNN 비중 %s" % (
+        auc_cnn.get(5, 0.0), auc_mlp.get(5, 0.0),
+        "/".join("%.3f@%.2f" % (auc_ens.get(5, {}).get(w, 0.0), w) for w in CNN_WEIGHTS),
+        "%.2f" % weight if active else "0(안전장치 대기)"))
+    base_d5 = ((base_h or {}).get("d5") or {}).get("base")
+    return {
+        "v": 1,
+        "win": WIN, "ch": SEQ_CH, "names": list(SEQ_NAMES),
+        "labels": {k: SEQ_LABELS[k] for k in SEQ_NAMES},
+        "filters": CNN_F, "kernel": CNN_K, "dense": CNN_D,
+        "w": {k: _encode(P[k]) for k in ("K", "kb", "D", "db", "O", "ob")},
+        "mu": [round(float(x), 6) for x in mu],
+        "sd": [round(float(x), 6) for x in sd],
+        "calib": [[round(a, 4), round(b, 4)] for a, b in ccalib],
+        "val": {k: v for k, v in cn_m.items() if k != "h"},      # 축약 = D+5
+        "val_h": ch,
+        "auc_mlp": {"d%d" % h: round(float(auc_mlp[h]), 3) for h in HORIZONS},
+        "auc_cnn": {"d%d" % h: round(float(auc_cnn[h]), 3) for h in HORIZONS},
+        "auc_ens": {"d%d" % h: {str(w): round(float(auc_ens[h][w]), 3) for w in CNN_WEIGHTS}
+                    for h in HORIZONS},
+        "min_auc": CNN_MIN_AUC,
+        "weight": round(float(weight), 2),
+        "active": bool(active),
+        "base": base_d5,
+        "n": int(len(Str)), "n_val": int(len(Sv)),
+        "epochs": int(ep_used),
+        "loss": {"hist": hist},
+        "secs": round(time.time() - t0, 1),
+    }
+
+
 # -------------------------------------------------------------------- 학습
 def train_from_db(conn, epochs=EPOCHS, log=None):
     """DB 일봉 시계열로 MLP를 실제 역전파 학습하고 meta에 저장한다."""
     np = _np()
     say = log or (lambda *a: None)
     t0 = time.time()
-    X, y_up, y_ret, dates, d_codes, n_codes = build_dataset(conn, log=say)
+    X, y_up, y_ret, dates, d_codes, n_codes, seq = build_dataset(conn, log=say)
     if X is None or len(X) < 500:
         say("    MLP 학습 건너뜀: 표본 부족")
         return None
@@ -695,6 +1065,11 @@ def train_from_db(conn, epochs=EPOCHS, log=None):
     tr_m = _metrics(P, Xtr, ytr, rtr, calib)
     va_m = _metrics(P, Xv, yv, rv, calib)
     va_raw = _metrics(P, Xv, yv, rv)
+
+    # ------------------------------------------------ 1D CNN(20일 차트 모양) 학습
+    cnn_model = _train_cnn_block(np, seq[is_tr], ytr, rtr, wtr, seq[~is_tr], yv, rv,
+                                 p_mlp_val=_val_probs(calib, z_val),
+                                 y_val=yv, base_h=(va_m.get("h") or {}), say=say)
     end_loss = float(_losses(P, Xtr, ytr, rtr, w=wtr)[0])
     imp_raw = np.abs(P["W1"]).sum(axis=1)
     tot = float(imp_raw.sum()) or 1.0
@@ -733,6 +1108,7 @@ def train_from_db(conn, epochs=EPOCHS, log=None):
         # 오답 복기: 채점이 끝난 실전 추천 표본을 이만큼 3배 가중으로 다시 학습
         "rec": {"n": int(n_replay), "w": REPLAY_WEIGHT,
                 "cases": len(wmap), "map": ["%s|%s" % k for k in sorted(wmap)][:60]},
+        "cnn": cnn_model,          # 1D CNN(차트 모양) + AUC 안전장치 결과
         "trained_at": time.strftime("%Y-%m-%d %H:%M"),
         "secs": round(time.time() - t0, 1),
     }
@@ -775,6 +1151,20 @@ def load_model(conn):
         }
         m["_mu"] = np.array(m["mu"], dtype=float)
         m["_sd"] = np.array(m["sd"], dtype=float)
+        c = m.get("cnn") or {}
+        if c.get("w"):
+            f = int(c.get("filters") or CNN_F)
+            d = int(c.get("dense") or CNN_D)
+            kc = int(c.get("kernel") or CNN_K) * int(c.get("ch") or SEQ_CH)
+            c["_P"] = {
+                "K": _decode(c["w"]["K"], (kc, f)), "kb": _decode(c["w"]["kb"], (f,)),
+                "D": _decode(c["w"]["D"], (2 * f, d)), "db": _decode(c["w"]["db"], (d,)),
+                "O": _decode(c["w"]["O"], (d, 2 * N_H)),
+                "ob": _decode(c["w"]["ob"], (2 * N_H,)),
+            }
+            c["_mu"] = np.array(c["mu"], dtype=float)
+            c["_sd"] = np.array(c["sd"], dtype=float)
+            m["cnn"] = c
         return m
     except Exception:                                       # noqa: BLE001
         return None
@@ -867,9 +1257,58 @@ def predict(model, feats):
     return out
 
 
+def cnn_predict(model, bars, base=None):
+    """마지막 봉 기준 1D CNN 단독 추론 — 20일 차트 모양만 보고 낸 확률·기대수익률.
+
+    봉이 WIN개 미만이거나(신규상장주 등) 저장된 CNN 가중치가 없으면 None.
+    반환: prob_d1/d3/d5/d10(%), ret_d1~d10(%), score(MLP와 같은 0~100 기준).
+    """
+    np = _np()
+    c = (model or {}).get("cnn") or {}
+    P = c.get("_P")
+    if not P or not bars:
+        return None
+    win = int(c.get("win") or WIN)
+    if len(bars) < win:
+        return None
+    seq, ok = sequence_matrix(bars)
+    if seq is None or not len(seq) or not bool(ok[-1]):
+        return None
+    mu = c.get("_mu")
+    sd = c.get("_sd")
+    if mu is None:
+        mu = np.array(c["mu"], dtype=float)
+        sd = np.array(c["sd"], dtype=float)
+    x = np.clip((seq[-1:].astype(float) - mu) / np.where(np.abs(sd) < 1e-6, 1.0, sd),
+                -CNN_CLIP, CNN_CLIP)
+    zo = _cnn_logits(P, x)[0]
+    rs = float(model.get("ret_scale") or RET_SCALE)
+    ca = c.get("calib") or []
+    out = {}
+    for k, h in enumerate(HORIZONS):
+        pair = ca[k] if (len(ca) > k and isinstance(ca[k], (list, tuple))) else (1.0, 0.0)
+        p = float(_sigmoid(float(pair[0]) * zo[k] + float(pair[1])))
+        out["prob_d%d" % h] = int(round(p * 100.0))
+        out["ret_d%d" % h] = round(float(zo[N_H + k]) * rs, 2)
+    b0 = base if base is not None else c.get("base")
+    try:
+        b0 = float(b0)
+    except (TypeError, ValueError):
+        b0 = 50.0
+    out["base"] = round(b0, 1)
+    out["score"] = int(round(max(0.0, min(100.0, 50.0 + (out["prob_d5"] - b0)))))
+    return out
+
+
 def predict_for_bars(bars, model, jerry_signal=None, news=None, disclosures=None,
                      research=None, jerry_map=None):
-    """마지막 봉 기준 예측. 오늘의 제리 판단 신호(jerry_signal)와 뉴스·재료를 함께 넣는다."""
+    """마지막 봉 기준 예측 — MLP(오늘 요약 18지표) + 1D CNN(20일 차트 모양) 앙상블.
+
+    오늘의 제리 판단 신호(jerry_signal)와 뉴스·재료를 MLP에 함께 넣고, CNN은
+    최근 20봉 모양만 본다. 안전장치(AUC 게이트)가 켜져 있을 때만 CNN 비중을 싞어
+    prob_d1/d3/d5/d10·ret_d1~d10을 섞고, 아니면 MLP 100%를 그대로 둔다.
+    반환에는 두 모델을 나란히 보여 줄 mlp_only(MLP 단독)와 cnn(참고·상태)이 붙는다.
+    """
     if not model:
         return None
     fv = feature_vector(bars, news=news, disclosures=disclosures, research=research,
@@ -887,6 +1326,77 @@ def predict_for_bars(bars, model, jerry_signal=None, news=None, disclosures=None
                 bars, news, disclosures, research)[-1]), 2)
         except Exception:                                   # noqa: BLE001
             pass
+    # MLP 단독 값은 화면의 '두 모델 판단 비교' 칸에 그대로 남긴다(앙상블 전 원본)
+    out["mlp_only"] = {
+        "score": out.get("score"), "signal": out.get("signal"),
+        "prob_d1": out.get("prob_d1"), "prob_d3": out.get("prob_d3"),
+        "prob_d5": out.get("prob_d5"), "prob_d10": out.get("prob_d10"),
+        "auc": (model.get("val") or {}).get("auc"),
+    }
+    # ------------------------------------------- 1D CNN(20일 차트 모양) + 안전장치
+    c = model.get("cnn") or {}
+    meta = {"active": False, "weight": 0.0, "auc": None, "score": None,
+            "prob_d1": None, "prob_d3": None, "prob_d5": None, "prob_d10": None,
+            "hint": ""}
+    if c:
+        base5 = (out.get("hb") or {}).get("d5")
+        cn = cnn_predict(model, bars, base=base5)
+        meta["auc"] = (c.get("val") or {}).get("auc")
+        if cn is None:
+            meta["hint"] = "봉 %d개 미만 — CNN은 건너뜁니다" % int(c.get("win") or WIN)
+        else:
+            for k in ("prob_d1", "prob_d3", "prob_d5", "prob_d10"):
+                meta[k] = cn.get(k)
+            meta["score"] = cn.get("score")
+            w = float(c.get("weight") or 0.0) if c.get("active") else 0.0
+            if w > 0:
+                meta["active"] = True
+                meta["weight"] = round(w, 2)
+                meta["hint"] = "20일 차트 모양 반영 · 비중 %d%%" % int(round(w * 100.0))
+                for h in HORIZONS:
+                    pm = out.get("prob_d%d" % h)
+                    pc = cn.get("prob_d%d" % h)
+                    if pm is None or pc is None:
+                        continue
+                    out["prob_d%d" % h] = int(round(
+                        _blend_probs(float(pm) / 100.0, float(pc) / 100.0, w) * 100.0))
+                    rm = out.get("ret_d%d" % h)
+                    rc = cn.get("ret_d%d" % h)
+                    if rm is not None and rc is not None:
+                        out["ret_d%d" % h] = round((1.0 - w) * float(rm) + w * float(rc), 2)
+                hb = out.get("hb") or {}
+                base5f = float(hb.get("d5") if hb.get("d5") is not None
+                               else (out.get("base") or 50.0))
+                p5 = float(out.get("prob_d5") or 0.0) / 100.0
+                out["score"] = int(round(max(0.0, min(100.0, 50.0 + (p5 * 100.0 - base5f)))))
+                out["signal"] = "신경망 " + signal_text(out["score"])
+                for h in HORIZONS:
+                    pv = out.get("prob_d%d" % h)
+                    if pv is None:
+                        continue
+                    bh = hb.get("d%d" % h)
+                    bh = float(bh if bh is not None else base5f)
+                    out["score_d%d" % h] = int(round(
+                        max(0.0, min(100.0, 50.0 + (float(pv) - bh)))))
+                out["prob_up5"] = out.get("prob_d5")
+                out["exp_ret10"] = out.get("ret_d10")
+            else:
+                mn = float(c.get("min_auc") or CNN_MIN_AUC)
+                try:
+                    au = float(meta["auc"])
+                except (TypeError, ValueError):
+                    au = 0.0
+                if au >= mn + 1e-9:
+                    meta["hint"] = "안전장치 대기 · 앙상블 개선 미달로 MLP 100%" 
+                else:
+                    meta["hint"] = "안전장치 대기 · CNN AUC %.3f < %.3f" % (au, mn)
+    # 앙상블이 켜졌으면 '동전 던지기(0.52)' 판정도 앙상블 기준으로 다시 본다
+    if meta.get("active"):
+        ea = ((c.get("auc_ens") or {}).get("d5") or {}).get(str(c.get("weight")))
+        if ea is not None:
+            out["ens_auc"] = ea
+            out["skill"] = bool(float(ea) >= 0.52)
+    out["cnn"] = meta
     return out
 
 
@@ -898,7 +1408,21 @@ def public_info(model, top=4):
     tr = model.get("train") or {}
     imp = (model.get("importance") or [])[:top]
     loss = model.get("loss") or {}
+    c = model.get("cnn") or {}
+    cinfo = None
+    if c:
+        cinfo = {
+            "v": c.get("v"), "active": bool(c.get("active")),
+            "weight": c.get("weight"), "auc": (c.get("val") or {}).get("auc"),
+            "min_auc": c.get("min_auc"), "win": c.get("win"), "ch": c.get("ch"),
+            "names": c.get("names"), "labels": c.get("labels"),
+            "val_h": c.get("val_h"), "auc_mlp": c.get("auc_mlp"),
+            "auc_cnn": c.get("auc_cnn"), "auc_ens": c.get("auc_ens"),
+            "n": c.get("n"), "n_val": c.get("n_val"),
+            "epochs": c.get("epochs"), "secs": c.get("secs"),
+        }
     return {
+        "v": model.get("v"),
         "n": model.get("n"),
         "n_train": model.get("n_train"),
         "n_val": model.get("n_val"),
@@ -924,4 +1448,5 @@ def public_info(model, top=4):
         "labels": model.get("labels"),
         "top": [{"label": x.get("label"), "pct": x.get("pct")} for x in imp],
         "importance": model.get("importance") or [],
+        "cnn": cinfo,
     }
