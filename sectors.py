@@ -124,6 +124,7 @@ SECTOR_NAME = {no: name for no, name, _inds, _codes in SECTOR_DEFS}
 SECTOR_INDUSTRIES = {no: tuple(inds) for no, _nm, inds, _c in SECTOR_DEFS}
 SECTOR_EXTRAS = {no: tuple(codes) for no, _nm, _i, codes in SECTOR_DEFS}
 SECTOR_ORDER = tuple(no for no, _nm, _i, _c in SECTOR_DEFS)
+SECTOR_VER = "2"        # DB가 어느 섹터 체계로 만들어졌는지(meta.sectors_ver) 표시
 
 # 로봇은 네이버 업종 어디에도 몰려 있지 않아(기계·전기제품·전자부품에 흩어짐)
 # 이름에 로봇·로보틱스가 들어가는 종목을 훑어볼 원천 업종을 따로 둔다.
