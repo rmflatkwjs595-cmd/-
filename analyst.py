@@ -1788,6 +1788,196 @@ def make_scenario(close, tech, wave, sup, res, consensus, total):
     }
 
 
+def jerry_signal(bars, flows, news, disclosures, research, consensus):
+    """신경망 입력용 제리 판단 신호(-1~+1) — 재료·수급·모멘텀·과열을 한 값으로 정리한다.
+
+    MLP를 돌리기 전에 나오는 값이라 신경망 출력과 순환하지 않는다.
+    뉴스·공시·리포트 점수 50%, 수급 점수 30%, 30일 모멘텀 20%에
+    단기 과열(RSI 75 이상)/침체(RSI 30 이하) 보정을 더한다.
+    """
+    if not bars:
+        return 0.0
+    try:
+        close = float(bars[-1].get("c") or 0)
+    except (TypeError, ValueError):
+        return 0.0
+    if close <= 0:
+        return 0.0
+    ns = score_news(news, disclosures, research, consensus, close).get("score") or 50.0
+    fs = 50.0
+    if flows:
+        try:
+            fs = score_flow(_flow_summary(flows, close)).get("score") or 50.0
+        except Exception:                                   # noqa: BLE001 (수급 자료 없는 시장)
+            fs = 50.0
+    mom = 0.0
+    if len(bars) >= 31:
+        try:
+            base = float(bars[-31].get("c") or 0)
+        except (TypeError, ValueError):
+            base = 0.0
+        if base > 0:
+            mom = max(-1.0, min(1.0, (close / base - 1.0) / 0.15))
+    sig = (0.50 * math.tanh((float(ns) - 50.0) / 18.0) +
+           0.30 * math.tanh((float(fs) - 50.0) / 18.0) + 0.20 * mom)
+    r = rsi([float(b.get("c") or 0) for b in bars])
+    if r is not None:
+        if r >= 75:
+            sig -= 0.15          # 단기 과열 — 추격 매수 신호는 깎는다
+        elif r <= 30:
+            sig += 0.15          # 과매도 — 반등 여지는 더한다
+    return round(max(-1.0, min(1.0, sig)), 3)
+
+
+# --------------------------------------------------------- 제리 예상 상승 시점
+# D+1·D+3·D+5·D+10 확률·기대수익률 + 4대 타점 + 수급 + ATR + 뉴스로 '며칠 내 상승' 판정
+RISE_TABLE = {
+    1: ("1일 내 단기 반등", "1일"),
+    3: ("1~3일 내 탄력", "1~3일"),
+    5: ("3~5일 내 돌파 시도", "3~5일"),
+    10: ("5~10일 중기 흐름", "5~10일"),
+}
+RISE_WAIT = "조정/관망 대기"
+RISE_TONE = {1: "단기 반등", 3: "반등 탄력", 5: "돌파 시도", 10: "중기 흐름"}
+
+
+def _hbase(mlp, h):
+    """D+h 구간의 검증 상승 빈도(%) — 확률을 '평균 종목 대비'로 읽기 위한 기준선."""
+    v = (mlp.get("hb") or {}).get("d%d" % h)
+    if v is None:
+        v = ((mlp.get("model") or {}).get("val_h") or {}).get("d%d" % h, {}).get("base")
+    try:
+        return float(v) if v is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _h_edge(mlp, h, analog):
+    """D+h 구간의 '검증 평균 종목 대비' 우위(0 = 평균, +면 상승 우위).
+
+    새 모델의 score_dN이 있으면 그것을, 없으면 확률−검증 상승 빈도, 마지막으로
+    과거 유사패턴 승률을 쓴다. 확률 자체는 구간마다 기준선이 달라(상승 빈도 39~46%)
+    그대로 비교할 수 없으므로 기준선을 빼서 같은 척도로 맞춘다.
+    """
+    sc = mlp.get("score_d%d" % h)
+    if sc is not None:
+        return float(sc) - 50.0
+    p = mlp.get("prob_d%d" % h)
+    base = _hbase(mlp, h)
+    if p is None and h == 5:
+        p, base = mlp.get("prob_up5"), (mlp.get("base") or base)
+    if p is not None:
+        base = float(base) if base is not None else 45.0
+        return float(p) - base
+    w = (analog.get("win") or {}).get("d%d" % h)
+    if w is not None:
+        return float(w) - 45.0
+    return None
+
+
+def rise_forecast(a):
+    """제리 예상 상승 시점 — 신경망 4구간 확률·기대수익률 + 차트 타점 + 수급·변동성·재료.
+
+    반환: rise_window(문구) · rise_days_est(1일/1~3일/3~5일/5~10일/관망) ·
+          rise_reason(1줄 근거) · rise_tone · rise_score(0~100) · rise_h(일)
+    """
+    a = a or {}
+    mlp = a.get("mlp") or {}
+    analog = a.get("analog") or {}
+    su = a.get("setups") or {}
+    flow = a.get("flow") or {}
+    news = a.get("news") or {}
+    atr = (a.get("signals") or {}).get("atr") or {}
+    try:
+        atr_pct = float(atr.get("pct")) if atr.get("pct") is not None else None
+    except (TypeError, ValueError):
+        atr_pct = None
+
+    edges = {}
+    for h in (1, 3, 5, 10):
+        e = _h_edge(mlp, h, analog)
+        if e is not None:
+            edges[h] = max(-40.0, min(40.0, e))
+    if not edges:
+        return {}
+
+    items = su.get("items") or []
+    best = max(items, key=lambda x: x.get("score") or 0) if items else {}
+    best_s = float(best.get("score") or 0)
+    best_k = best.get("key") or ""
+    best_label = best.get("label") or ""
+
+    def _num(v):
+        try:
+            return float(v)
+        except (TypeError, ValueError):
+            return None
+
+    flow_s = _num(flow.get("score"))
+    news_s = _num(news.get("score"))
+
+    peak = max(edges.values())
+    # 차트 타점·수급은 '오늘이 살 자리인가'를 보태는 보정 — 어느 구간인지는 신경망이 정한다
+    setup_bonus = 0.5 * min(2.0, max(0.0, (best_s - 65.0) / 10.0)) if best_s else 0.0
+    flow_bonus = (0.3 * min(1.5, max(0.0, (flow_s - 55.0) / 15.0))
+                  if flow_s is not None else 0.0)
+    peak_t = peak + setup_bonus + flow_bonus
+    # 차트가 '상승 직전·바닥 반등'을 강하게 가리키면 더 이른 구간을 인정한다
+    bias = 0.7 if (best_s >= 70 and best_k in ("pre_rally", "bounce")) else 0.0
+    chosen = None
+    if peak >= 1.0 and peak_t >= 1.5:      # 신경망이 최소한 평균보다 유리하고, 종합 우위가 문턱을 넘을 때
+        target = max(0.8, peak - 1.0 - bias)     # 정점에 가까운 가장 이른 구간
+        for h in (1, 3, 5, 10):
+            if edges.get(h) is not None and edges[h] >= target:
+                chosen = h
+                break
+
+    win_label, days = RISE_TABLE.get(chosen, (RISE_WAIT, "관망"))
+    bits = []
+    if chosen:
+        p = mlp.get("prob_d%d" % chosen)
+        bb = _hbase(mlp, chosen)
+        if p is not None and bb is not None:
+            bits.append("D+%d 상승확률 %d%%(평균 %d%%)" % (chosen, int(round(p)), int(round(bb))))
+        elif p is not None:
+            bits.append("D+%d 상승확률 %d%%" % (chosen, int(round(p))))
+        w = (analog.get("win") or {}).get("d%d" % chosen)
+        if p is None and w is not None:
+            bits.append("유사패턴 D+%d 승률 %d%%" % (chosen, int(round(w))))
+    else:
+        p = mlp.get("prob_d5") or mlp.get("prob_up5")
+        if p is not None:
+            bb = ((mlp.get("base")) or 45.0)
+            bits.append("D+5 상승확률 %d%%(평균 %d%%)" % (int(round(p)), int(round(float(bb)))))
+    if best_s >= 55 and best_label:
+        bits.append("%s %d점" % (best_label, int(round(best_s))))
+    if flow_s is not None:
+        if flow_s >= 55:
+            bits.append("수급 %d점" % int(round(flow_s)))
+        elif flow_s <= 40:
+            bits.append("수급 이탈" if not chosen else "수급은 아직 약함")
+    if atr_pct:
+        bits.append("ATR %.1f%%" % atr_pct)
+    if news_s is not None and news_s >= 60:
+        bits.append("재료 %d점" % int(round(news_s)))
+
+    concl = {
+        1: "내일 바로 반등을 노릴 자리",
+        3: "1~3일 안에 반등이 붙을 자리",
+        5: "3~5일 안에 저항 돌파를 시도할 자리",
+        10: "5~10일 걸쳐 중기 흐름을 이어갈 자리",
+    }.get(chosen, "확률이 엇갈려 조정을 지켜볼 자리")
+    reason = "%s — %s입니다" % (" · ".join(bits[:4]), concl) if bits else concl + "입니다"
+    return {
+        "rise_window": win_label,
+        "rise_days_est": days,
+        "rise_reason": reason,
+        "rise_tone": "up" if chosen else "wait",
+        "rise_score": int(round(max(0.0, min(100.0, 50.0 + peak * 2.0)))),
+        "rise_h": chosen,
+    }
+
+
 # ------------------------------------------------------------------- 종합 조립
 def analyze_stock(stock, bars, metrics, fundamentals, flows, news, disclosures,
                   research, consensus, index_bars=None, regime=None,
@@ -1905,6 +2095,15 @@ def analyze_stock(stock, bars, metrics, fundamentals, flows, news, disclosures,
     if mlp_score is not None:
         total = (1.0 - MLP_WEIGHT) * total + MLP_WEIGHT * mlp_score
 
+    # 제리 예상 상승 시점 — D+1·D+3·D+5·D+10 확률·기대수익률에 차트 타점·수급·ATR·재료를 더한다
+    rise = rise_forecast({"mlp": mlp or {}, "setups": setups, "signals": ind,
+                          "flow": flow_score, "news": news_score, "analog": analog})
+    mlp_out = None
+    if mlp:
+        mlp_out = dict(mlp, weight=MLP_WEIGHT)
+        mlp_out.update({k: rise[k] for k in ("rise_window", "rise_days_est", "rise_reason")
+                        if rise.get(k)})
+
     scenario = make_scenario(close, tech, wave, sup, res, consensus, total)
     guide = position_guide(regime, int(round(clamp(total))), scenario)
     levels = levels_table(sup, res, close, scenario["stop"], scenario["target1"])
@@ -1986,7 +2185,8 @@ def analyze_stock(stock, bars, metrics, fundamentals, flows, news, disclosures,
         "signals": ind,
         "setups": setups,
         "analog": analog,
-        "mlp": (dict(mlp, weight=MLP_WEIGHT) if mlp else None),
+        "rise": (rise or None),
+        "mlp": mlp_out,
         "risk": {"guide": guide, "levels": levels},
         "comment": comment,
     }
@@ -2262,6 +2462,14 @@ def compute_targets_and_note(a):
     flow = a.get("flow") or {}
     score = numv(a.get("score"), 50.0)
 
+    # 제리 예상 상승 시점 — 저장된 리포트만으로 지금 다시 계산한다(모델·타점·수급·ATR·재료)
+    rise = rise_forecast(a)
+    mlp_rise = None
+    if a.get("mlp") or rise:
+        mlp_rise = dict(a.get("mlp") or {})
+        mlp_rise.update({k: rise[k] for k in ("rise_window", "rise_days_est", "rise_reason")
+                         if rise.get(k)})
+
     entry = numv(sc.get("entry"), close)
     stop = numv(sc.get("stop")) or None
     base1 = numv(sc.get("target1")) or close * 1.05
@@ -2487,6 +2695,8 @@ def compute_targets_and_note(a):
             "consensus_pct": (round((ct / close - 1) * 100.0, 1) if ct else None),
         },
         "day_target": day,
+        "rise": (rise or None),
+        "mlp": mlp_rise,
     }
 
 

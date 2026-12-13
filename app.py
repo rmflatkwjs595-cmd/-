@@ -1341,7 +1341,13 @@ def live_report(code, regime=None, row=None, model=None):
             ind_name = ""
     item["industry_no"], item["industry_name"] = ind_no, ind_name
     analog = _analog_for(res["bars"], code)
-    mlp = ml_model.predict_for_bars(res["bars"], model)
+    # 오늘의 제리 판단 신호(뉴스·재료·수급·모멘텀)와 뉴스·공시를 함께 신경망에 넣는다
+    jsig = analyst.jerry_signal(res["bars"], res.get("flows"), res.get("news"),
+                                res.get("disclosures"), res.get("research"),
+                                res.get("consensus"))
+    mlp = ml_model.predict_for_bars(res["bars"], model, jerry_signal=jsig,
+                                    news=res.get("news"), disclosures=res.get("disclosures"),
+                                    research=res.get("research"))
     a = analyst.analyze_stock(item, res["bars"], res["metrics"], res["fundamentals"],
                               res["flows"], res["news"], res["disclosures"],
                               res["research"], res["consensus"], regime=regime,
@@ -1351,7 +1357,7 @@ def live_report(code, regime=None, row=None, model=None):
     if not a:
         return None
     if mlp:
-        a["mlp"] = dict(mlp, model=ml_model.public_info(model))
+        a["mlp"] = dict(a.get("mlp") or mlp, model=ml_model.public_info(model))
     chart = [[b["d"], b["o"], b["h"], b["l"], b["c"], b["v"]]
              for b in res["bars"][-CHART_BARS:]]
     week = [[b["d"], b["o"], b["h"], b["l"], b["c"], b["v"]]

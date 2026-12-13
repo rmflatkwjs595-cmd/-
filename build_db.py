@@ -850,6 +850,35 @@ def _tf_bars(cur, code, tf):
                                  "WHERE code=? AND tf=? ORDER BY date", (code, tf)).fetchall()]
 
 
+def log_mlp_horizons(model):
+    """4구간(D+1·D+3·D+5·D+10) 학습 결과를 한 줄씩 남긴다."""
+    if not model:
+        return
+    vh = model.get("val_h") or {}
+    bits = []
+    for k in ("d1", "d3", "d5", "d10"):
+        m = vh.get(k) or {}
+        bits.append("D+%s AUC %s·적중 %s%%(평균 %s%%)" % (
+            k[1:], m.get("auc"), m.get("acc"), m.get("base")))
+    print("    MLP 구간별 검증: " + " · ".join(bits))
+    print("    MLP 보정(Platt): %s" % model.get("calib"))
+
+
+def log_rise_mix(conn):
+    """제리 예상 상승 시점 분포 — 재분석 결과가 한쪽으로 몰렸는지 확인용."""
+    from collections import Counter
+    cnt = Counter()
+    for (raw,) in conn.execute("SELECT json FROM analysis").fetchall():
+        try:
+            a = json.loads(raw)
+        except (TypeError, ValueError):
+            continue
+        cnt[((a.get("rise") or {}).get("rise_window")) or "-"] += 1
+    if cnt:
+        print("    제리 예상 상승 시점: " + " · ".join(
+            "%s %d" % (k, v) for k, v in cnt.most_common()))
+
+
 def rebuild(conn):
     """DB의 원자료만으로 분석을 다시 계산한다."""
     cur = conn.cursor()
@@ -898,7 +927,10 @@ def rebuild(conn):
         close = bars[-1]["c"]
         metrics["flow"] = analyst._flow_summary(flows, close)
         analog = match_patterns(conn, bars, code)
-        mlp = ml_model.predict_for_bars(bars, mlp_model_data)
+        # 제리 판단·재료 신호도 신경망 입력으로 — 오늘의 뉴스·공시·리포트·수급·모멘텀
+        jsig = analyst.jerry_signal(bars, flows, news, discs, research, consensus)
+        mlp = ml_model.predict_for_bars(bars, mlp_model_data, jerry_signal=jsig,
+                                        news=news, disclosures=discs, research=research)
         a = analyst.analyze_stock(item, bars, metrics, fund, flows, news, discs,
                                   research, consensus, regime=regime,
                                   weekly=weekly, monthly=monthly, analog=analog,
@@ -1280,8 +1312,10 @@ def main():
             print("MLP 학습 완료: 표본 %d · 검증 적중률 %s%% · AUC %s · Top %s" % (
                 model["n"], model["val"].get("acc"), model["val"].get("auc"),
                 ", ".join(x["label"] for x in model["importance"][:4])))
+            log_mlp_horizons(model)
         n = rebuild(conn)
         print("재분석 완료: %d종목" % n)
+        log_rise_mix(conn)
         record_recommendations(conn)
         evaluate_recommendations(conn)
         _rebuild_sectors(conn)
@@ -1384,8 +1418,10 @@ def main():
             nn["n"], nn.get("codes"), nn["val"].get("acc"), nn["val"].get("auc"),
             nn["loss"].get("start"), nn["loss"].get("end"),
             ", ".join(x["label"] for x in nn["importance"][:4])))
+        log_mlp_horizons(nn)
     n_recalc = rebuild(conn)
     print("    재계산 %d종목 (볼린저·RSI탈출·이평수렴·ATR·거래량·OBV·매물대·VWAP·RS·유사패턴·타점 반영)" % n_recalc)
+    log_rise_mix(conn)
     record_recommendations(conn)              # 그날 Top Pick을 실전 기록으로 남긴다
     evaluate_recommendations(conn)
 

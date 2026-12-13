@@ -12,16 +12,21 @@
 
 구조
 ----
-    Input(16) -> Dense(32, ReLU) -> Dense(16, ReLU) -> Output(2)
-    출력 1: D+5 상승 확률(Sigmoid)
-    출력 2: D+10 기대수익률 %(Linear, 학습 시 1/10로 스케일)
-    손실 = BCE + 0.5*MSE + L2 weight decay,  optimizer = Adam
-    마지막에 검증 구간 로짓으로 Platt 보정(sigmoid(a·z+b))을 맞춰 확률을 실제 상승 빈도에 가깝게 조정
+    Input(16) -> Dense(32, ReLU) -> Dense(16, ReLU) -> Output(8)
+    출력 1~4: D+1 · D+3 · D+5 · D+10 상승 확률(Sigmoid)
+    출력 5~8: D+1 · D+3 · D+5 · D+10 기대수익률 %(Linear, 학습 시 1/10로 스케일)
+    손실 = 4구간 (BCE + 0.5*MSE) 평균 + L2 weight decay,  optimizer = Adam
+    마지막에 검증 구간 로짓으로 구간별 Platt 보정(sigmoid(a·z+b))을 맞춰
+    확률을 실제 상승 빈도에 가깝게 조정
 
 피처(16개, 전부 스케일 없는 수치로 표준화)
     5·20·60일 수익률 / 5·20·60·112·224일선 이격도 / 20일선 기울기 /
     RSI(14) / 볼린저 %B·밴드폭 백분위 / ATR% / 거래량비 5·20 /
     양봉·음봉 거래량 매집비 / VWAP 이격도
+    + 제리 신호 2개 — 뉴스·재료 신호(당일 뉴스·공시·리포트의 호재/악재)와
+      제리 판단 신호(뉴스·수급·모멘텀·과열을 정리한 -1~+1). 둘 다 이미 -1~+1로
+      정규화되어 있어 표준편차 대신 고정 스케일 1을 쓴다(뉴스가 드문 날 0에 몰려도
+      표준화가 폭주하지 않게).
     (5·20·60 이평 수렴도는 세 이격도의 범위로 결정되므로 별도 입력 없이
      이격도 3개에서 신경망이 결합해 학습한다)
 """
@@ -31,7 +36,7 @@ import json
 import time
 
 META_KEY = "mlp_model"
-VERSION = 3
+VERSION = 4
 REPLAY_WEIGHT = 3.0     # 채점이 끝난 실전 추천(목표 달성·손절 이탈) 표본의 학습 가중치
 
 # (키, 화면 표기) — 순서가 곧 입력 차원 순서다. 학습·추론이 같은 순서를 쓴다.
@@ -52,15 +57,21 @@ FEATURES = (
     ("volr", "거래량비 5/20"),
     ("accum", "양봉/음봉 매집비"),
     ("vwap", "VWAP 이격도"),
+    ("news_sig", "뉴스·재료 신호"),
+    ("jerry_sig", "제리 판단 신호"),
 )
 FEATURE_KEYS = tuple(k for k, _ in FEATURES)
 FEATURE_LABELS = dict(FEATURES)
 N_IN = len(FEATURE_KEYS)
+# 이미 -1~+1로 정규화된 제리 신호는 경험적 표준편차 대신 고정 스케일을 쓴다(0 근처에 몰려도 안전)
+FIXED_SCALE = {"news_sig": 1.0, "jerry_sig": 1.0}
 
-ARCH = (N_IN, 32, 16, 2)
+# 예측 구간(거래일). API·화면의 prob_d1/prob_d3/prob_d5/prob_d10, ret_d1~ret_d10 순서와 같다.
+HORIZONS = (1, 3, 5, 10)
+N_H = len(HORIZONS)
+ARCH = (N_IN, 32, 16, 2 * N_H)    # 상승 로짓 4개 + 기대수익률 4개
 WARMUP = 224          # 224일선까지 필요 → 224번째 봉부터 피처가 완성된다
-HORIZON_UP = 5        # D+5 상승 여부
-HORIZON_RET = 10      # D+10 기대수익률
+LABEL_MAX = HORIZONS[-1]   # 가장 긴 라벨(D+10)이 있는 구간만 학습 표본으로 쓴다
 RET_SCALE = 10.0      # 기대수익률 %를 1/10로 스케일해 회귀 안정화
 VAL_RATIO = 0.2       # 시계열 기준 최근 20%를 검증셋으로
 EPOCHS = 60
@@ -161,9 +172,95 @@ def _pct_rank(x, look):
     return out
 
 
+# ------------------------------------------------------- 제리·재료 신호 피처
+def _date_key(v):
+    """날짜 문자열 앞 10자(YYYY-MM-DD). 봉·뉴스의 형식이 달라도 같은 날로 묶는다."""
+    return str(v or "")[:10]
+
+
+def _word_lists():
+    """뉴스 호재/악재 키워드는 analyst와 같은 사전을 쓴다(화면 점수와 같은 기준)."""
+    try:
+        import analyst as _an
+        return tuple(_an.POS_WORDS), tuple(_an.NEG_WORDS)
+    except Exception:                                       # noqa: BLE001
+        return (), ()
+
+
+def news_signal_series(bars, news=None, disclosures=None, research=None):
+    """봉 날짜별 뉴스·공시·리포트 호재/악재 신호(-1~+1).
+
+    각 봉 날짜에 나온 제목만 세고, 그날 이후 자료가 그날 피처에 섞이지 않게 한다.
+    하루짜리 스파이크를 줄이려고 직전 2봉까지 1 · 0.6 · 0.35로 이어 받는다.
+    """
+    np = _np()
+    n = len(bars)
+    out = np.zeros(n)
+    if not n:
+        return out
+    pos, neg = _word_lists()
+    if not pos and not neg:
+        return out
+    tally = {}                    # 날짜 → [호재 수, 악재 수]
+
+    def _add(dt, title, bonus=0.0):
+        k = _date_key(dt)
+        if not k:
+            return
+        t = title or ""
+        p = 1.0 if any(w in t for w in pos) else 0.0
+        q = 1.0 if any(w in t for w in neg) else 0.0
+        a = tally.setdefault(k, [0.0, 0.0])
+        a[0] += p + bonus
+        a[1] += q
+
+    for it in news or []:
+        _add(it.get("dt") or it.get("date"), it.get("title"))
+    for it in disclosures or []:
+        _add(it.get("dt") or it.get("date"), it.get("title"))
+    for it in research or []:
+        _add(it.get("dt") or it.get("date"), it.get("title"), bonus=0.3)
+
+    raw = np.zeros(n)
+    for i, b in enumerate(bars):
+        a = tally.get(_date_key(b.get("d") or b.get("date")))
+        if a:
+            raw[i] = (a[0] - a[1]) / (a[0] + a[1] + 1.5)
+    for i in range(n):
+        v = raw[i]
+        if i >= 1:
+            v += 0.6 * raw[i - 1]
+        if i >= 2:
+            v += 0.35 * raw[i - 2]
+        out[i] = max(-1.0, min(1.0, v))
+    return out
+
+
+def jerry_signal_series(bars, jerry_map=None, jerry_signal=None):
+    """봉 날짜별 제리 판단 신호(-1~+1). 마지막 봉은 오늘의 제리 신호로 덮어쓸 수 있다."""
+    np = _np()
+    n = len(bars)
+    out = np.zeros(n)
+    if not n:
+        return out
+    jm = jerry_map or {}
+    for i, b in enumerate(bars):
+        v = jm.get(_date_key(b.get("d") or b.get("date")))
+        if v is not None:
+            out[i] = max(-1.0, min(1.0, float(v)))
+    if jerry_signal is not None:
+        out[n - 1] = max(-1.0, min(1.0, float(jerry_signal)))
+    return out
+
+
 # ------------------------------------------------------------- 피처 행렬 추출
-def feature_matrix(bars):
-    """일봉 리스트 → (유효 인덱스 배열, 피처 행렬). 학습·추론 공용."""
+def feature_matrix(bars, news=None, disclosures=None, research=None,
+                   jerry_map=None, jerry_signal=None):
+    """일봉 리스트 → (유효 인덱스 배열, 피처 행렬). 학습·추론 공용.
+
+    news·disclosures·research는 그 종목의 자료 전체(날짜별로 알아서 맞춘다),
+    jerry_map은 {날짜: -1~+1}, jerry_signal은 마지막 봉에 넣을 오늘의 제리 신호.
+    """
     np = _np()
     n = len(bars)
     if n < WARMUP + 3:
@@ -218,6 +315,8 @@ def feature_matrix(bars):
         clip(volr, 0.05, 20.0),
         clip(accum, 0.02, 30.0),
         clip(vdev, -60.0, 120.0),
+        np.clip(news_signal_series(bars, news, disclosures, research), -1.0, 1.0),
+        np.clip(jerry_signal_series(bars, jerry_map, jerry_signal), -1.0, 1.0),
     ]
     X = np.column_stack(cols)
     idx = np.arange(n)
@@ -225,11 +324,13 @@ def feature_matrix(bars):
     return idx[ok], X[ok]
 
 
-def feature_vector(bars):
+def feature_vector(bars, news=None, disclosures=None, research=None,
+                   jerry_map=None, jerry_signal=None):
     """마지막 봉 시점의 피처 1행(추론용). 없으면 None."""
     if not bars:
         return None
-    idx, X = feature_matrix(bars)
+    idx, X = feature_matrix(bars, news=news, disclosures=disclosures, research=research,
+                            jerry_map=jerry_map, jerry_signal=jerry_signal)
     if X is None or not len(idx):
         return None
     if idx[-1] != len(bars) - 1:
@@ -238,8 +339,45 @@ def feature_vector(bars):
 
 
 # ------------------------------------------------------------------ 데이터셋
+def _safe_rows(conn, sql, code):
+    """테이블이 없는 구버전 DB에서도 학습이 멈추지 않게."""
+    try:
+        return conn.execute(sql, (code,)).fetchall()
+    except Exception:                                       # noqa: BLE001
+        return []
+
+
+def _jerry_map(conn, code):
+    """그 종목의 날짜별 제리 판단 신호(-1~+1).
+
+    실전 추천 기록(recommendation_history)과 저장된 현재 분석(analysis)의 종합 점수를
+    50 중심으로 옮긴다. 기록이 없는 날은 0(중립)으로 둔다.
+    """
+    out = {}
+    for r in _safe_rows(conn, "SELECT rec_date, score FROM recommendation_history "
+                              "WHERE code=? AND score IS NOT NULL", code):
+        v = _jerry_val(r[1])
+        if v is not None and r[0]:
+            out[_date_key(r[0])] = v
+    for r in _safe_rows(conn, "SELECT trade_date, score FROM analysis WHERE code=?", code):
+        v = _jerry_val(r[1])
+        if v is not None and r[0]:
+            out[_date_key(r[0])] = v
+    return out
+
+
+def _jerry_val(score):
+    try:
+        return max(-1.0, min(1.0, (float(score) - 50.0) / 50.0))
+    except (TypeError, ValueError):
+        return None
+
+
 def build_dataset(conn, log=None):
-    """analyst.db 일봉 → (X, D+5 상승 라벨, D+10 수익률, 날짜, 종목코드, 종목 수)."""
+    """analyst.db 일봉 → (X, 상승 라벨 (n,4), 수익률 (n,4), 날짜, 종목코드, 종목 수).
+
+    라벨 열 순서는 HORIZONS(D+1·D+3·D+5·D+10)와 같다. D+10 라벨이 있는 구간만 쓴다.
+    """
     np = _np()
     cols = "date,open,high,low,close,volume"
     codes = [r[0] for r in conn.execute("SELECT code FROM stocks ORDER BY code").fetchall()]
@@ -250,18 +388,28 @@ def build_dataset(conn, log=None):
                             (code,)).fetchall()
         bars = [{"d": r[0], "o": r[1], "h": r[2], "l": r[3], "c": r[4], "v": r[5]}
                 for r in rows]
-        if len(bars) < WARMUP + HORIZON_RET + 3:
+        if len(bars) < WARMUP + LABEL_MAX + 3:
             continue
-        idx, X = feature_matrix(bars)
+        # 제리 판단·재료 신호 — 그 종목의 당시 뉴스·공시·리포트와 기록된 제리 점수
+        news = [{"dt": r[0], "title": r[1]} for r in _safe_rows(
+            conn, "SELECT dt,title FROM news WHERE code=?", code)]
+        discs = [{"dt": r[0], "title": r[1]} for r in _safe_rows(
+            conn, "SELECT dt,title FROM disclosures WHERE code=?", code)]
+        research = [{"dt": r[0], "title": r[1]} for r in _safe_rows(
+            conn, "SELECT dt,title FROM research WHERE code=?", code)]
+        jm = _jerry_map(conn, code)
+        idx, X = feature_matrix(bars, news=news, disclosures=discs, research=research,
+                                jerry_map=jm)
         if X is None or not len(idx):
             continue
         c = np.array([float(b["c"]) for b in bars], dtype=float)
-        keep = idx <= len(bars) - 1 - HORIZON_RET          # 라벨(D+10)이 있는 구간만
+        keep = idx <= len(bars) - 1 - LABEL_MAX            # 가장 긴 라벨(D+10)이 있는 구간만
         idx, X = idx[keep], X[keep]
         if not len(idx):
             continue
-        up = (c[idx + HORIZON_UP] > c[idx]).astype(float)
-        ret = (c[idx + HORIZON_RET] / np.maximum(c[idx], 1e-9) - 1.0) * 100.0
+        base = np.maximum(c[idx], 1e-9)
+        up = np.column_stack([(c[idx + h] > c[idx]).astype(float) for h in HORIZONS])
+        ret = np.column_stack([(c[idx + h] / base - 1.0) * 100.0 for h in HORIZONS])
         Xs.append(X)
         yups.append(up)
         yrets.append(ret)
@@ -318,26 +466,29 @@ def _sigmoid(x):
 
 
 def _losses(P, X, y_up, y_ret, idx=None, w=None):
-    """(총손실, BCE, MSE, 확률, 기대수익률%). idx는 구간, w는 표본 가중치."""
+    """(총손실, BCE, MSE, 확률행렬, 기대수익률%). idx는 구간, w는 표본 가중치.
+
+    y_up·y_ret은 (n, 4) — 손실은 4개 구간의 평균이라 구간이 늘어도 epoch 손실 척도가 같다.
+    """
     np = _np()
     if idx is not None:
         X, y_up, y_ret = X[idx], y_up[idx], y_ret[idx]
         if w is not None:
             w = w[idx]
     _, _, _, _, z3 = _forward(P, X)
-    p = _sigmoid(z3[:, 0])
+    p = _sigmoid(z3[:, :N_H])
     bce_i = -(y_up * np.log(p + 1e-9) + (1.0 - y_up) * np.log(1.0 - p + 1e-9))
-    mse_i = (z3[:, 1] - y_ret / RET_SCALE) ** 2
+    mse_i = (z3[:, N_H:] - y_ret / RET_SCALE) ** 2
     if w is None:
         bce = float(np.mean(bce_i))
         mse = float(np.mean(mse_i))
     else:
         ws = float(np.sum(w)) or 1.0
-        bce = float(np.sum(bce_i * w) / ws)
-        mse = float(np.sum(mse_i * w) / ws)
+        bce = float(np.sum(bce_i * w[:, None]) / ws)
+        mse = float(np.sum(mse_i * w[:, None]) / ws)
     l2 = WD * (float(np.sum(P["W1"] ** 2)) + float(np.sum(P["W2"] ** 2))
                + float(np.sum(P["W3"] ** 2)))
-    return bce + W_RET * mse + l2, bce, mse, p, z3[:, 1] * RET_SCALE
+    return bce + W_RET * mse + l2, bce, mse, p, z3[:, N_H:] * RET_SCALE
 
 
 def _grads(P, X, y_up, y_ret, w=None):
@@ -347,10 +498,11 @@ def _grads(P, X, y_up, y_ret, w=None):
         w = np.ones(n)
     ws = float(np.sum(w)) or 1.0
     z1, a1, z2, a2, z3 = _forward(P, X)
-    p = _sigmoid(z3[:, 0])
+    p = _sigmoid(z3[:, :N_H])
     dz3 = np.empty_like(z3)
-    dz3[:, 0] = (p - y_up) * w / ws
-    dz3[:, 1] = W_RET * 2.0 * (z3[:, 1] - y_ret / RET_SCALE) * w / ws
+    wc = (w / ws)[:, None]
+    dz3[:, :N_H] = (p - y_up) * wc
+    dz3[:, N_H:] = W_RET * 2.0 * (z3[:, N_H:] - y_ret / RET_SCALE) * wc
     G = {}
     G["W3"] = a2.T @ dz3 + 2.0 * WD * P["W3"]
     G["b3"] = dz3.sum(axis=0)
@@ -417,26 +569,39 @@ def _fit_platt(z, y):
     return a, b
 
 
-def _metrics(P, X, y_up, y_ret, calib=(1.0, 0.0)):
+def _metrics(P, X, y_up, y_ret, calib=None):
+    """구간별(D+1·D+3·D+5·D+10) 검증 지표. 축약 키 acc·auc·rmse는 D+5 기준(기존 화면 호환).
+
+    calib은 구간별 Platt (a, b) 리스트. y_up·y_ret은 (n, 4).
+    """
     np = _np()
     if not len(X):
         return {}
     z3 = _logits(P, X)
-    a, b = calib
-    p = _sigmoid(a * z3[:, 0] + b)
-    ret = z3[:, 1] * RET_SCALE
-    rmse = float(np.sqrt(np.mean((ret - y_ret) ** 2)))
-    acc = float(((p > 0.5) == (y_up > 0.5)).mean())
-    brier = float(np.mean((p - y_up) ** 2))
-    return {
-        "acc": round(acc * 100.0, 1),
-        "auc": round(_auc(y_up, z3[:, 0]) or 0.0, 3),
-        "rmse": round(rmse, 2),
-        "base": round(float(y_up.mean() * 100.0), 1),
-        "pred_up": round(float((p > 0.5).mean() * 100.0), 1),
-        "brier": round(brier, 4),
-        "n": int(len(X)),
-    }
+    n_out = z3.shape[1]
+    cal = list(calib or [(1.0, 0.0)] * N_H)
+    per = {}
+    for k, h in enumerate(HORIZONS):
+        if n_out < 2 * N_H:
+            break
+        a, b = cal[k] if k < len(cal) else (1.0, 0.0)
+        p = _sigmoid(a * z3[:, k] + b)
+        ret = z3[:, N_H + k] * RET_SCALE
+        yk, rk = y_up[:, k], y_ret[:, k]
+        per["d%d" % h] = {
+            "acc": round(float(((p > 0.5) == (yk > 0.5)).mean()) * 100.0, 1),
+            "auc": round(_auc(yk, z3[:, k]) or 0.0, 3),
+            "rmse": round(float(np.sqrt(np.mean((ret - rk) ** 2))), 2),
+            "base": round(float(yk.mean() * 100.0), 1),
+            "pred_up": round(float((p > 0.5).mean() * 100.0), 1),
+            "brier": round(float(np.mean((p - yk) ** 2)), 4),
+            "n": int(len(X)),
+        }
+    if not per:
+        return {}
+    out = dict(per.get("d5") or list(per.values())[-1])
+    out["h"] = per
+    return out
 
 
 # -------------------------------------------------------------------- 학습
@@ -473,6 +638,9 @@ def train_from_db(conn, epochs=EPOCHS, log=None):
     mu = Xtr.mean(axis=0)
     sd = Xtr.std(axis=0)
     sd[sd < 1e-6] = 1.0
+    for i, k in enumerate(FEATURE_KEYS):
+        if k in FIXED_SCALE:            # 제리 신호는 이미 -1~+1 → 고정 스케일
+            mu[i], sd[i] = 0.0, FIXED_SCALE[k]
     Xtr = (Xtr - mu) / sd
     Xv = (Xv - mu) / sd
 
@@ -511,15 +679,19 @@ def train_from_db(conn, epochs=EPOCHS, log=None):
             patience += 1
         if ep % 10 == 0 or ep == epochs:
             vm = _metrics(P, Xv, yv, rv)
-            say("    MLP epoch %02d/%d  train %.4f  val %.4f  적중률 %s%%  AUC %s" % (
-                ep, epochs, tr_loss, va_loss, vm.get("acc"), vm.get("auc")))
+            hh = vm.get("h") or {}
+            say("    MLP epoch %02d/%d  train %.4f  val %.4f  AUC D+1 %s · D+3 %s · D+5 %s · D+10 %s" % (
+                ep, epochs, tr_loss, va_loss,
+                hh.get("d1", {}).get("auc"), hh.get("d3", {}).get("auc"),
+                hh.get("d5", {}).get("auc"), hh.get("d10", {}).get("auc")))
         if patience >= 10:
             say("    MLP 조기 종료 (epoch %d, val 손실 개선 정체)" % ep)
             break
 
     P = best
-    # 검증 구간 로짓으로 Platt 보정 → 확률을 실제 상승 빈도에 맞춘다
-    calib = _fit_platt(_logits(P, Xv)[:, 0], yv)
+    # 검증 구간 로짓으로 구간별 Platt 보정 → 확률을 실제 상승 빈도에 맞춘다
+    z_val = _logits(P, Xv)
+    calib = [_fit_platt(z_val[:, k], yv[:, k]) for k in range(N_H)]
     tr_m = _metrics(P, Xtr, ytr, rtr, calib)
     va_m = _metrics(P, Xv, yv, rv, calib)
     va_raw = _metrics(P, Xv, yv, rv)
@@ -535,6 +707,7 @@ def train_from_db(conn, epochs=EPOCHS, log=None):
         "v": VERSION,
         "base_rate": (va_m.get("base") or 50.0),
         "arch": list(ARCH),
+        "hours": list(HORIZONS),
         "features": list(FEATURE_KEYS),
         "labels": {k: FEATURE_LABELS[k] for k in FEATURE_KEYS},
         "w": {k: _encode(P[k]) for k in ("W1", "b1", "W2", "b2", "W3", "b3")},
@@ -546,11 +719,12 @@ def train_from_db(conn, epochs=EPOCHS, log=None):
         "codes": int(n_codes),
         "split": cut,
         "period": [min(dates), max(dates)],
-        "val": va_m,
+        "val": {k: v for k, v in va_m.items() if k != "h"},   # 축약 키 = D+5(기존 호환)
+        "val_h": va_m.get("h") or {},                        # 구간별 적중률·AUC·RMSE
         "val_raw": {"acc": va_raw.get("acc"), "auc": va_raw.get("auc"),
                     "pred_up": va_raw.get("pred_up")},
-        "calib": [round(calib[0], 4), round(calib[1], 4)],
-        "train": tr_m,
+        "calib": [[round(a, 4), round(b, 4)] for a, b in calib],
+        "train": {k: v for k, v in tr_m.items() if k != "h"},
         "ret_scale": RET_SCALE,
         "loss": {"start": round(float(loss0 if loss0 is not None else 0.0), 4),
                  "end": round(end_loss, 4),
@@ -629,10 +803,11 @@ def signal_text(prob_pct):
 
 
 def predict(model, feats):
-    """표준화 → 순전파 → {prob_up5, exp_ret10, signal, score}.
+    """표준화 → 순전파 → 구간별 확률·기대수익률.
 
-    prob_up5는 Platt 보정된 실제 확률(%), score는 그 확률을 검증 구간 상승 빈도
-    기준으로 50 중심으로 옮긴 0~100 의견 점수다(평균 종목 = 50, 종합 점수 반영용).
+    반환: prob_d1/prob_d3/prob_d5/prob_d10(%), ret_d1~ret_d10(%),
+          prob_up5·exp_ret10(기존 호환 = D+5·D+10), signal, score, base.
+    score는 D+5 확률을 검증 구간 상승 빈도 기준으로 50 중심에 옮긴 0~100 의견 점수다.
     """
     np = _np()
     if model is None or feats is None:
@@ -647,24 +822,72 @@ def predict(model, feats):
         sd = np.array(model["sd"], dtype=float)
     x = (np.asarray(feats, dtype=float) - mu) / np.where(np.abs(sd) < 1e-6, 1.0, sd)
     z3 = _logits(P, x.reshape(1, -1))
-    ca = model.get("calib") or (1.0, 0.0)
-    p = float(_sigmoid(float(ca[0]) * z3[0, 0] + float(ca[1])))
-    ret = float(z3[0, 1]) * float(model.get("ret_scale") or RET_SCALE)
-    prob = int(round(p * 100.0))
+    rs = float(model.get("ret_scale") or RET_SCALE)
     base = float(model.get("base_rate") or 50.0)
-    score = int(round(max(0.0, min(100.0, 50.0 + (p * 100.0 - base)))))
-    return {"prob_up5": prob, "exp_ret10": round(ret, 2),
-            "signal": "신경망 " + signal_text(score), "score": score,
-            "base": round(base, 1)}
+    ca = model.get("calib") or []
+    out = {"base": round(base, 1)}
+    hours = list(model.get("hours") or [])
+    if hours == list(HORIZONS) and z3.shape[1] >= 2 * N_H:
+        for k, h in enumerate(HORIZONS):
+            pair = ca[k] if (isinstance(ca, list) and len(ca) > k
+                             and isinstance(ca[k], (list, tuple))) else (1.0, 0.0)
+            p = float(_sigmoid(float(pair[0]) * z3[0, k] + float(pair[1])))
+            out["prob_d%d" % h] = int(round(p * 100.0))
+            out["ret_d%d" % h] = round(float(z3[0, N_H + k]) * rs, 2)
+        p5 = out["prob_d5"] / 100.0
+    else:
+        # 4구간 이전(2출력) 모델 호환 — D+5 확률·D+10 기대수익률만 제공
+        pair = ca if (isinstance(ca, (list, tuple)) and len(ca) == 2
+                      and not isinstance(ca[0], (list, tuple))) else (1.0, 0.0)
+        p = float(_sigmoid(float(pair[0]) * z3[0, 0] + float(pair[1])))
+        out["prob_d5"] = int(round(p * 100.0))
+        out["ret_d10"] = round(float(z3[0, 1]) * rs, 2)
+        p5 = p
+    out["prob_up5"] = out["prob_d5"]
+    out["exp_ret10"] = out["ret_d10"]
+    score = int(round(max(0.0, min(100.0, 50.0 + (p5 * 100.0 - base)))))
+    out["score"] = score
+    out["signal"] = "신경망 " + signal_text(score)
+    # 구간별 0~100 점수 — 그 구간 검증 상승 빈도를 50으로 둔 상대값(평균 종목 = 50)
+    vh = model.get("val_h") or {}
+    hb = {}
+    for h in HORIZONS:
+        b = (vh.get("d%d" % h) or {}).get("base")
+        if b is not None:
+            hb["d%d" % h] = round(float(b), 1)
+    if hb:
+        out["hb"] = hb
+    for h in HORIZONS:
+        pv = out.get("prob_d%d" % h)
+        if pv is None:
+            continue
+        bh = hb.get("d%d" % h)
+        bh = float(bh) if bh is not None else base
+        out["score_d%d" % h] = int(round(max(0.0, min(100.0, 50.0 + (float(pv) - bh)))))
+    return out
 
 
-def predict_for_bars(bars, model):
+def predict_for_bars(bars, model, jerry_signal=None, news=None, disclosures=None,
+                     research=None, jerry_map=None):
+    """마지막 봉 기준 예측. 오늘의 제리 판단 신호(jerry_signal)와 뉴스·재료를 함께 넣는다."""
     if not model:
         return None
-    fv = feature_vector(bars)
+    fv = feature_vector(bars, news=news, disclosures=disclosures, research=research,
+                        jerry_map=jerry_map, jerry_signal=jerry_signal)
     if fv is None:
         return None
-    return predict(model, fv)
+    out = predict(model, fv)
+    if out is None:
+        return None
+    if jerry_signal is not None:
+        out["jerry_sig"] = round(float(jerry_signal), 2)
+    if news or disclosures or research:
+        try:
+            out["news_sig"] = round(float(news_signal_series(
+                bars, news, disclosures, research)[-1]), 2)
+        except Exception:                                   # noqa: BLE001
+            pass
+    return out
 
 
 def public_info(model, top=4):
@@ -685,6 +908,8 @@ def public_info(model, top=4):
         "rmse": va.get("rmse"),
         "base": va.get("base"),
         "acc_train": tr.get("acc"),
+        "hours": model.get("hours") or [],
+        "val_h": model.get("val_h"),
         "split": model.get("split"),
         "period": model.get("period"),
         "trained_at": model.get("trained_at"),
