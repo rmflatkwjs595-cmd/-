@@ -2691,6 +2691,8 @@ NOTE_US_KO = {
     "earnings": "실적", "revenue": "매출", "margin": "마진", "expansion": "확장",
     "loss": "손실", "miss": "실적 하회", "sinks": "급락", "falls": "하락",
     "lawsuit": "소송", "probe": "조사", "cut": "감축", "layoffs": "감원",
+    "slump": "급락", "bearish": "약세론", "plunge": "급락", "drop": "하락",
+    "warn": "경고", "downgrade": "투자의견 하향", "weak": "약세", "selloff": "매도세",
 }
 
 
@@ -2920,24 +2922,23 @@ def analyst_note_paras(c):
     else:
         pos_v = ""
 
-    head = "[투자의견: %s] %s%s" % (rating, fm(close), "는" if us else "은")
+    head = "%s%s" % (fm(close), "는" if us else "은")
     head += (" " + pos_v + " —") if pos_v else " —"
 
     if buy:
         weak = deficit or (rev_yoy is not None and _nv(rev_yoy) <= -3) or val_bad
+        tail = ("실적 확인이 필요한 매수(BUY) 관점입니다" if weak
+                else "중장기 우상향 근거가 유효해 매수(BUY) 관점입니다")
         if val_c and not val_bad:
-            body = "%s에 %s, %s" % (earn_c, val_c,
-                                    "실적 확인이 필요합니다" if weak
-                                    else "중장기 우상향 근거 유효")
+            body = "%s에 %s, %s" % (earn_c, val_c, tail)
         else:
             body = "%s%s %s, %s" % (
-                earn_c, josa(earn_c, ("이지만", "지만"))[len(earn_c):], val_c or flow_c,
-                "실적 확인이 필요합니다" if weak else "중장기 우상향 근거 유효")
+                earn_c, josa(earn_c, ("이지만", "지만"))[len(earn_c):], val_c or flow_c, tail)
     elif score >= 58:
         if _flow_strong(us, flow):
-            body = "%s에 %s, 분할 접근이 유효합니다" % (earn_c, flow_c)
+            body = "%s에 %s, 분할 매수로 접근할 구간입니다" % (earn_c, flow_c)
         else:
-            body = "%s%s %s%s 확인 후 분할이 맞습니다" % (
+            body = "%s%s %s%s 확인 후 분할 매수가 맞습니다" % (
                 earn_c, josa(earn_c, ("이지만", "지만"))[len(earn_c):],
                 flow_c, josa(flow_c, ("이라", "라"))[len(flow_c):])
     elif hold:
@@ -2966,7 +2967,8 @@ def analyst_note_paras(c):
         if not why:
             why.append("차트 약세")
         why_v = "·".join([why[0]] + _rot(why[1:], c.get("code"), 1)) if len(why) > 1 else why[0]
-        body = "%s%s 신규 진입은 보류" % (why_v, josa(why_v, ("으로", "로"))[len(why_v):])
+        body = "%s%s 신규 진입은 보류하고 비중을 줄일 구간입니다" % (
+            why_v, josa(why_v, ("으로", "로"))[len(why_v):])
     p1 = "%s %s." % (head, body)
 
     # ---------------------------------------------------- 2문단: 모멘텀 + 실제 리스크
@@ -3091,12 +3093,12 @@ def analyst_note_paras(c):
         vr = _nv(chart.get("vol_ratio"), 1.0)
         if neg:
             risk_txt = "다만 %s 관련 악재성 보도는 경계 요인입니다." % _clean_title(
-                ", ".join(neg[:2]), 16)
+                ", ".join(NOTE_US_KO.get(x.lower(), x) for x in neg[:2]), 16)
         elif vr and vr < 0.8:
             risk_txt = "거래량이 60일 평균을 밑돌아 돌파 확인이 필요합니다."
         else:
             risk_txt = "목표가까지 거래량 동반이 필요합니다."
-    p2 = "[핵심 포인트 · 리스크] %s %s" % (cat, risk_txt)
+    p2 = "%s %s" % (cat, risk_txt)
 
     # ---------------------------------------------------- 3문단: 단기·중장기 전략
     su_k, su_v = c.get("su_best_k") or "", _nv(c.get("su_best_v"))
@@ -3141,13 +3143,13 @@ def analyst_note_paras(c):
     nums = "스윙 %s(+%.1f%%)·중장기 %s(+%.1f%%)·손절 %s" % (
         fm(short_val), short_pct, fm(mid_val), mid_pct, fm(stop))
     if reduce:
-        p3 = ("[단기·중장기 전략] 반등하면 %s(+%.1f%%) 부근 비중 축소, %s 이탈이면 손절, "
+        p3 = ("반등하면 %s(+%.1f%%) 부근 비중 축소, %s 이탈이면 손절, "
               "중장기 %s(+%.1f%%)%s 실적 반전까지 보수적." % (
                   fm(short_val), short_pct, fm(stop), fm(mid_val), mid_pct,
                   "는" if us else "은"))
     elif hold:
         mid_p = "는" if us else josa(fm(mid_val), ("은", "는"))[len(fm(mid_val)):]
-        p3 = ("[단기·중장기 전략] %s까지 단기 대응, %s 이탈이면 손절, 중장기 %s(+%.1f%%)%s "
+        p3 = ("단기로는 %s까지 대응, %s 이탈이면 손절, 중장기 %s(+%.1f%%)%s "
               "%s%s 확인된 뒤 재평가." % (
                   fm(short_val), fm(stop), fm(mid_val), mid_pct, mid_p,
                   long_ev, josa(long_ev, ("이", "가"))[len(long_ev):]))
@@ -3160,7 +3162,7 @@ def analyst_note_paras(c):
             plan = "밴드 안 분할 매수"
         else:
             plan = "눌림 분할"
-        p3 = ("[단기·중장기 전략] %s%s 보고 %s, 중장기는 %s — %s." % (
+        p3 = ("단기로는 %s%s 보고 %s, 중장기는 %s — %s." % (
             short_ev, josa(short_ev, ("을", "를"))[len(short_ev):], plan, long_ev, nums))
         if day.get("price"):
             p3 = p3[:-1] + " (단타 %s)" % fm(day["price"]) + "."
