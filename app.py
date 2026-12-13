@@ -22,6 +22,8 @@ import subprocess
 import sys
 import threading
 
+from concurrent.futures import ThreadPoolExecutor
+
 from flask import Flask, jsonify, make_response, request, send_from_directory
 
 import analyst
@@ -1239,12 +1241,15 @@ def load():
                     cards[code] = analyst.pick_fields(a)
                 lists[name].append(code)
 
-        # 섹터 필터용: 업종별 종목 코드
+        # 섹터 필터용: 통합 섹터별 종목 코드
         sector_map = {}
         try:
-            for r in conn.execute("SELECT code,industry_no FROM stocks "
+            for r in conn.execute("SELECT code,name,industry_no,industry_name FROM stocks "
                                   "WHERE industry_no IS NOT NULL AND industry_no<>''"):
-                sector_map.setdefault(str(r["industry_no"]), []).append(r["code"])
+                sec_no, _nm = sectors.resolve(r["industry_no"], r["code"],
+                                              r["industry_name"] or "", r["name"] or "")
+                if sec_no:
+                    sector_map.setdefault(sec_no, []).append(r["code"])
         except sqlite3.Error:
             sector_map = {}
 
@@ -1439,6 +1444,10 @@ def live_report(code, regime=None, row=None, model=None):
             ind_name = (groups.get(ind_no) or {}).get("name") or ""
         except Exception:                                   # noqa: BLE001
             ind_name = ""
+    item["industry_no"], item["industry_name"] = ind_no, ind_name
+    # 라이브 분석도 실전 연관 섹터로 — 에스피지를 새로 분석해도 '로봇'으로 뜨게
+    ind_no, ind_name = sectors.resolve(item["industry_no"], code, item["industry_name"],
+                                       item.get("name") or "")
     item["industry_no"], item["industry_name"] = ind_no, ind_name
     analog = _analog_for(res["bars"], code)
     # 오늘의 제리 판단 신호(뉴스·재료·수급·모멘텀)와 뉴스·공시를 함께 신경망에 넣는다
@@ -1647,45 +1656,176 @@ def search_all(conn, q, limit=12):
     return out
 
 
-# ------------------------------------------------------- 업종 전 종목
+# ------------------------------------------------------- 섹터 전 종목(업종 통합)
 SECTOR_API = build_db.BASE + "/api/stocks/industry/{no}?page={page}&pageSize=100"
-SECTOR_TTL = 300                     # 업종 구성·시세 5분 캐시
+SECTOR_TTL = 300                     # 섹터 구성·시세 5분 캐시
 _SECTOR_CACHE = {}
 _SECTOR_LOCK = threading.Lock()
+PREFERRED_RE = re.compile(r"우(?:B|C|\(전환\))?$|\d우")
+
+
+def _sector_row(x):
+    """네이버 업종 목록의 한 종목 → 화면용 시세."""
+    code = str(x.get("itemCode") or "")
+    if not CODE_RE.match(code):
+        return None
+    nm = str(x.get("stockName") or code)
+    return {
+        "code": code, "name": nm,
+        "price": analyst.to_float(x.get("closePrice")),
+        "chg": analyst.to_float(x.get("fluctuationsRatio"), 0.0),
+        "market": "코스피" if str(x.get("sosok")) == "0" else "코스닥",
+        "value": analyst.to_float(x.get("accumulatedTradingValue"), 0.0) or 0.0,
+        "preferred": bool(PREFERRED_RE.search(nm)),
+    }
+
+
+def _industry_page(sess, no, total=None):
+    """업종 한 개의 구성 종목 전부(100개씩 페이지) + 업종명·전체 수."""
+    rows_out, name = [], ""
+    for page in (1, 2, 3, 4, 5, 6):
+        d = build_db.get_json(sess, SECTOR_API.format(no=no, page=page),
+                              tries=1, timeout=6) or {}
+        gi = d.get("groupInfo") or {}
+        name = name or gi.get("name") or ""
+        if total is None and gi.get("totalCount") is not None:
+            total = int(gi.get("totalCount") or 0)
+        rows = d.get("stocks") or []
+        for x in rows:
+            it = _sector_row(x)
+            if it:
+                rows_out.append(it)
+        if not rows or len(rows) < 100 or (total and len(rows_out) >= total):
+            break
+    return rows_out, name, total
+
+
+def _quote_extras(codes):
+    """업종에 없는 대표 테마 종목 시세 — 네이버 종목 기본+통합 조회를 병렬로."""
+    out = {}
+    if not codes:
+        return out
+
+    def work(code):
+        sess = build_db.session()
+        try:
+            b = build_db.get_json(sess, build_db.STOCK_BASIC.format(code=code),
+                                  tries=1, timeout=6) or {}
+            if not b.get("closePrice"):
+                return code, None
+            val = 0.0
+            try:
+                integ = build_db.get_json(sess, build_db.INTEGRATION.format(code=code),
+                                          tries=1, timeout=6) or {}
+                info = {i.get("code"): i.get("value")
+                        for i in (integ.get("totalInfos") or [])}
+                val = analyst.parse_amount(info.get("accumulatedTradingValue")) or 0.0
+            except Exception:                           # noqa: BLE001
+                val = 0.0
+            nm = str(b.get("stockName") or code)
+            exch = (b.get("stockExchangeType") or {}).get("code")
+            return code, {
+                "code": code, "name": nm,
+                "price": analyst.to_float(b.get("closePrice")),
+                "chg": analyst.to_float(b.get("fluctuationsRatio"), 0.0),
+                "market": "코스피" if exch == "KS" else "코스닥",
+                "value": (val or 0.0) / 1e8,
+                "preferred": bool(PREFERRED_RE.search(nm)),
+            }
+        finally:
+            sess.close()
+
+    with ThreadPoolExecutor(max_workers=6) as ex:
+        for code, it in ex.map(work, codes):
+            if it:
+                out[code] = it
+    return out
+
+
+def _sector_theme_live(no):
+    """통합 섹터(로봇·제약·바이오 …) 전 종목 — 매핑된 네이버 업종들 + 대표 테마 종목.
+
+    업종 안에서 다른 섹터로 덮어쓴 종목(전기제품의 에스피지 → 로봇)은 원래 업종
+    목록에서 빼고, 이 섹터 목록에만 넣는다. DB에 있는 종목은 네이버가 막혀도 함께 싣는다.
+    """
+    own_inds = tuple(sectors.SECTOR_INDUSTRIES.get(no) or ())
+    scan_inds = tuple(sectors.SECTOR_SCAN.get(no) or ())
+    extras = sectors.SECTOR_EXTRAS.get(no) or ()
+    name = sectors.sector_name(no)
+    got = []
+
+    def work(ind):
+        sess = build_db.session()
+        try:
+            return ind, _industry_page(sess, ind)[0]
+        except Exception:                               # noqa: BLE001
+            return ind, []
+        finally:
+            sess.close()
+
+    if own_inds or scan_inds:
+        with ThreadPoolExecutor(max_workers=6) as ex:
+            for ind, rows in ex.map(work, own_inds + scan_inds):
+                got.append((ind, rows))
+    items, seen = [], set()
+    for ind, rows in got:
+        own = ind in own_inds          # 이 섹터에 그대로 속하는 업종인가
+        for it in rows:
+            code = it["code"]
+            if code in seen:
+                continue
+            # 코드·이름이 다른 섹터를 가리키면(에스피지→로봇, 포스코퓨처엠→2차전지) 제외.
+            # 훑어보기용 업종(기계 등)에서는 이 섹터로 확정된 종목만 남긴다.
+            sec = sectors.resolve("", code, "", it["name"])[0]
+            if sec != no and not (own and sec == ""):
+                continue
+            seen.add(code)
+            it["sector"] = sec or ind
+            items.append(it)
+    quotes = _quote_extras([c for c in extras if c not in seen])
+    for code in extras:
+        it = quotes.get(code)
+        if it and code not in seen:
+            seen.add(code)
+            items.append(it)
+    # DB에만 있는 종목(네이버 업종 목록에 없거나 수집이 막힌 경우)도 함께 보여 준다
+    conn = db()
+    if conn is not None:
+        try:
+            for r in conn.execute("SELECT code,name,market,price,change_pct,"
+                                  "trading_value,industry_no,industry_name FROM stocks"):
+                sec_no, _nm = sectors.resolve(r["industry_no"], r["code"],
+                                              r["industry_name"] or "", r["name"] or "")
+                if sec_no != no or r["code"] in seen:
+                    continue
+                seen.add(r["code"])
+                items.append({"code": r["code"], "name": r["name"], "market": r["market"],
+                              "price": r["price"], "chg": round(r["change_pct"] or 0, 2),
+                              "value": (r["trading_value"] or 0) / 1e8, "preferred": False})
+        except sqlite3.Error:
+            pass
+        finally:
+            conn.close()
+    total = len(items)
+    return items, name, total
 
 
 def _sector_live(no):
-    """네이버 업종 구성 종목(전 종목) — 실패하면 빈 목록."""
-    items, name, total = [], "", None
+    """네이버 업종 한 개의 구성 종목(전 종목) — 실패하면 빈 목록.
+
+    다른 섹터로 덮어쓴 종목(전기제품의 에스피지)은 그 업종 목록에서 빼 둔다.
+    """
     try:
         sess = build_db.session()
-        for page in (1, 2, 3):
-            d = build_db.get_json(sess, SECTOR_API.format(no=no, page=page),
-                                  tries=1, timeout=6) or {}
-            gi = d.get("groupInfo") or {}
-            name = name or gi.get("name") or ""
-            if gi.get("totalCount") is not None:
-                total = int(gi.get("totalCount") or 0)
-            elif d.get("totalCount") is not None:
-                total = int(d.get("totalCount") or 0)
-            rows = d.get("stocks") or []
-            for x in rows:
-                code = str(x.get("itemCode") or "")
-                if not CODE_RE.match(code):
-                    continue
-                items.append({
-                    "code": code, "name": x.get("stockName") or code,
-                    "price": analyst.to_float(x.get("closePrice")),
-                    "chg": analyst.to_float(x.get("fluctuationsRatio"), 0.0),
-                    "market": "코스피" if str(x.get("sosok")) == "0" else "코스닥",
-                    "value": analyst.to_float(x.get("accumulatedTradingValue"), 0.0) or 0.0,
-                    "preferred": bool(re.search(r"우(?:B|C|\(전환\))?$|\d우", str(x.get("stockName") or ""))),
-                })
-            if not rows or len(rows) < 100 or (total and len(items) >= total):
-                break
+        rows, name, total = _industry_page(sess, no)
+        return [it for it in rows if not sectors.overridden(it["code"], it["name"])], name, total
     except Exception:                                       # noqa: BLE001
-        return [], name, total
-    return items, name, total
+        return [], "", None
+    finally:
+        try:
+            sess.close()
+        except Exception:                                   # noqa: BLE001
+            pass
 
 
 def _sector_db(no):
@@ -1714,16 +1854,22 @@ def _sector_db(no):
 
 @app.get("/api/sector/<no>")
 def sector(no):
-    """업종 구성 전 종목(네이버 업종 상세) — 누르면 그 종목 실시간 분석으로 연결된다."""
+    """섹터 구성 전 종목 — 누르면 그 종목 실시간 분석으로 연결된다.
+
+    통합 섹터(T_ROBOT 등)와 네이버 업종 번호(278 등)를 모두 받는다.
+    """
     no = (no or "").strip()
-    if not re.match(r"^\d{1,4}$", no):
+    if not re.match(r"^(?:\d{1,4}|T_[A-Z]+)$", no):
         return jsonify(error="bad_sector"), 400
     now = time.time()
     with _SECTOR_LOCK:
         hit = _SECTOR_CACHE.get(no)
     if hit and now - hit[0] < SECTOR_TTL:
         return jsonify(hit[1])
-    items, name, total = _sector_live(no)
+    if sectors.is_theme(no):
+        items, name, total = _sector_theme_live(no)
+    else:
+        items, name, total = _sector_live(no)
     src = "naver"
     if not items:
         items, db_name = _sector_db(no)

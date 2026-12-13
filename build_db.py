@@ -821,6 +821,8 @@ def store(conn, res, market, groups=None):
     trade_date = bars[-1]["d"]
     ind_no = res.get("industry_no") or ""
     ind_name = ((groups or {}).get(ind_no) or {}).get("name") or ""
+    # 네이버 업종 → 실전 연관 섹터(에스피지는 전기제품이 아니라 '로봇')
+    ind_no, ind_name = sectors.resolve(ind_no, code, ind_name, item.get("name") or "")
     cur.execute(
         "INSERT OR REPLACE INTO stocks(code,name,market,price,change_pct,volume,"
         "trading_value,market_value,trade_date,industry_no,industry_name) "
@@ -953,8 +955,12 @@ def rebuild(conn):
             continue
         weekly = _tf_bars(cur, code, "W")
         monthly = _tf_bars(cur, code, "M")
+        sec_no, sec_nm = sectors.resolve(row[2] or "", code, row[3] or "", row[0] or "")
+        if (row[2] or "") != sec_no or (row[3] or "") != sec_nm:
+            cur.execute("UPDATE stocks SET industry_no=?, industry_name=? WHERE code=?",
+                        (sec_no, sec_nm, code))
         item = {"code": code, "name": row[0], "market": row[1],
-                "industry_no": row[2] or "", "industry_name": row[3] or ""}
+                "industry_no": sec_no, "industry_name": sec_nm}
         mrow = cur.execute("SELECT json FROM metrics WHERE code=?", (code,)).fetchone()
         frow = cur.execute("SELECT json FROM fundamentals WHERE code=?", (code,)).fetchone()
         metrics = json.loads(mrow[0]) if mrow else {}
@@ -987,8 +993,8 @@ def rebuild(conn):
                                   index_closes=_index_closes(market, item.get("market")),
                                   mlp=mlp)
         if a:
-            a["industry"] = row[3] or ""
-            a["industry_no"] = row[2] or ""
+            a["industry"] = sec_nm
+            a["industry_no"] = sec_no
             cur.execute("INSERT OR REPLACE INTO analysis(code,trade_date,score,json) "
                         "VALUES(?,?,?,?)",
                         (code, a["trade_date"], a["score"],

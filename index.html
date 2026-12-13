@@ -1504,7 +1504,7 @@
       '<button class="sc-top" data-sector="'+esc(s.no)+'" data-sector-name="'+esc(s.name)+'">'+
         '<span class="sc-rank">'+(weak?"↓":rank)+'</span>'+
         '<span class="sc-nm"><span class="n">'+esc(s.name)+'</span>'+
-          '<span class="s"><span class="num">'+n(s.n)+'종목</span>'+
+          '<span class="s"><span class="num">'+n(s.u||s.n)+'종목</span>'+
           '<span class="st '+cls(s.day_chg)+'">당일 '+pct(s.day_chg)+'</span>'+
           (num(s.news)>=60?'<span class="st" style="color:var(--gold)">뉴스 '+Math.round(num(s.news))+'</span>':'')+
           '</span></span>'+
@@ -1524,7 +1524,7 @@
           '<span class="nm">'+esc(x.name)+'</span><span class="c '+cls(x.chg)+'">'+pct(x.chg)+'</span></button>';
       }).join("")+'</div>'+
       '<button class="more" data-sector="'+esc(s.no)+'" data-sector-name="'+esc(s.name)+'">'+
-        esc(s.name)+' 종목 '+n(s.n)+'개 보기 →</button>'+
+        esc(s.name)+' 종목 '+n(s.u||s.n)+'개 보기 →</button>'+
     '</article>';
   }
 
@@ -1539,7 +1539,8 @@
       return;
     }
     var html='<div class="sec-intro">기준일 종가·수급·거래대금·뉴스로 계산한 <b>다음 거래일 강세 예상 섹터</b>입니다. '+
-      '섹터명을 누르면 해당 업종 종목만 모아 보여 줍니다.</div>';
+      '연관 업종을 묶은 실전 섹터라 로봇·제약·바이오처럼 같이 움직이는 종목을 한 번에 봅니다. '+
+      '섹터명을 누르면 그 섹터 종목 전체를 모아 보여 줍니다.</div>';
     strong.forEach(function(x,i){ html+=sectorCard(x,i+1); });
     if(weak.length){
       html+='<div class="sec-h" style="margin:13px 0 8px"><h2>약세 · 자금유출 섹터</h2>'+
@@ -1547,9 +1548,9 @@
       weak.forEach(function(x){ html+=sectorCard(x,0); });
     }
     if(all.length){
-      html+='<div class="panel"><div class="p-hd"><span class="l">S</span><h3>전체 업종 점수</h3>'+
+      html+='<div class="panel"><div class="p-hd"><span class="l">S</span><h3>전체 섹터 점수</h3>'+
         '<span class="r">'+all.length+'개</span></div>'+
-        '<table class="stab"><thead><tr><th>업종</th><th>점수</th><th>당일</th><th>5일</th><th>수급5일</th></tr></thead><tbody>'+
+        '<table class="stab"><thead><tr><th>섹터</th><th>점수</th><th>당일</th><th>5일</th><th>수급5일</th></tr></thead><tbody>'+
         all.map(function(r){
           return '<tr data-sector="'+esc(r.no)+'" data-sector-name="'+esc(r.name)+'">'+
             '<td>'+esc(r.name)+'</td>'+
@@ -1558,7 +1559,7 @@
             '<td class="'+cls(r.ret5)+'">'+pct(r.ret5)+'</td>'+
             '<td class="'+cls(r.flow5)+'">'+sgn(r.flow5)+n(r.flow5)+'</td></tr>';
         }).join("")+'</tbody></table></div>';
-      html+='<div class="foot-note" style="border-top:0;padding-top:2px">수급 단위는 억원. 섹터 점수는 해당 업종 종목(3종목 이상)의 시총가중 수익률·외인·기관 순매수·거래대금 증가율·뉴스 키워드를 상대평가한 값입니다.</div>';
+      html+='<div class="foot-note" style="border-top:0;padding-top:2px">수급 단위는 억원. 섹터 점수는 연관 업종을 묶은 섹터 종목(3종목 이상)의 시총가중 수익률·외인·기관 순매수·거래대금 증가율·뉴스 키워드를 상대평가한 값입니다.</div>';
     }
     $("list").innerHTML=html;
   }
@@ -1570,7 +1571,7 @@
     var codes=(sm[no]||[]).slice();
     codes.sort(function(a,b){ return num((stocks[b]||{}).score)-num((stocks[a]||{}).score); });
     $("sec-title").textContent=state.sector.name;
-    $("sec-desc").textContent="업종 내 종합 점수 순 · 전 종목은 아래에서";
+    $("sec-desc").textContent="섹터 내 종합 점수 순 · 전 종목은 아래에서";
     var html='<div class="list-full"><button class="sec-chip" data-clear-sector="1">🏭 '+esc(state.sector.name)+
       ' ✕</button><div style="height:8px"></div></div>';
     html+=codes.map(function(c){ var x=stocks[c]; return x?cardHTML(x):""; }).join("");
@@ -1580,7 +1581,7 @@
     loadSectorAll(no);
   }
 
-  /* 업종 구성 전 종목(네이버 업종 상세) — 분석 안 된 종목도 눌러서 바로 실시간 분석 */
+  /* 섹터 구성 전 종목(네이버 업종 + 대표 테마) — 분석 안 된 종목도 눌러서 바로 실시간 분석 */
   function loadSectorAll(no){
     var box=$("sec-all");
     if(!box||!no) return;

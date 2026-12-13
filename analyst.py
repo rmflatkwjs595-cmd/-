@@ -2212,6 +2212,27 @@ def quant_block(fundamentals, metrics, market=None, price=None, industry=None):
 
 
 # ------------------------------------------------------------------- 종합 조립
+def _unified_sector(stock):
+    """종목의 업종을 실전 연관 섹터(로봇·제약·바이오·2차전지 …)로 통일한다.
+
+    sectors.py가 analyst를 쓰므로 순환 import를 피해 여기서만 지연 import한다.
+    이름이 바뀔 때만 새 dict를 만들어 원본 종목 dict는 건드리지 않는다.
+    """
+    ind_no = stock.get("industry_no") or ""
+    ind_nm = stock.get("industry_name") or ""
+    try:
+        import sectors as _sectors                     # noqa: PLC0415
+        sec_no, sec_nm = _sectors.resolve(ind_no, stock.get("code"), ind_nm,
+                                          stock.get("name") or "")
+    except Exception:                                   # noqa: BLE001
+        return stock
+    if sec_no == ind_no and sec_nm == ind_nm:
+        return stock
+    out = dict(stock)
+    out["industry_no"], out["industry_name"] = sec_no, sec_nm
+    return out
+
+
 def analyze_stock(stock, bars, metrics, fundamentals, flows, news, disclosures,
                   research, consensus, index_bars=None, regime=None,
                   weekly=None, monthly=None, yearly=None, analog=None,
@@ -2224,6 +2245,7 @@ def analyze_stock(stock, bars, metrics, fundamentals, flows, news, disclosures,
     """
     if len(bars) < 5:
         return None
+    stock = _unified_sector(stock)        # 업종 46~79개 → 실전 16개 연관 섹터
     closes = [b["c"] for b in bars]
     highs = [b["h"] for b in bars]
     lows = [b["l"] for b in bars]

@@ -49,6 +49,154 @@ SESSION_SLOTS = (
 )
 
 
+# ------------------------------------------------- 실전 연관 섹터(업종 통합)
+# 네이버 표준 업종(46~79개)은 실전에서 쓰기엔 너무 잘게 쪼개져 있다.
+# 에스피지는 '전기제품', 레인보우로보틱스는 '기계', 제약·생물공학·건강관리장비는
+# 따로 놀아서 '로봇'이나 '제약·바이오'를 한 번에 볼 수 없었다. 그래서 종목이 실제로
+# 같이 움직이는 연관 업종끼리 16개 실전 섹터로 묶는다.
+#   · 네이버 업종(no)이 기본 매핑 — 그 업종 종목은 전부 해당 섹터로 간다.
+#   · 업종 안에서 성격이 다른 대표 테마 종목은 종목 코드로 덮어쓴다(에스피지→로봇,
+#     포스코퓨처엠·에코프로→2차전지, 두산에너빌리티→전력기기·원전).
+#   · 코드를 덮어쓴 종목은 원래 업종 목록에서는 빠지고 새 섹터 목록에만 나온다.
+SECTOR_DEFS = (
+    # (섹터코드, 이름, 네이버 업종 no, 대표 테마 종목 코드)
+    ("T_SEMI", "반도체·전자부품",
+     ("278", "282", "269", "327", "293", "307", "338"),
+     ("005930", "000660", "042700", "007660", "058470", "403870", "000990", "402340")),
+    ("T_ROBOT", "로봇",
+     (),
+     ("058610", "277810", "454910", "108490", "389500", "437730", "348340",
+      "056080", "117730", "160190", "455900", "098460", "199430", "466100",
+      "468670", "484810", "319400", "090360")),
+    ("T_BIO", "제약·바이오",
+     ("261", "286", "281", "262", "288", "316"),
+     ("207940", "068270", "196170", "128940", "000100", "141080", "298380",
+      "214370", "214450", "028300", "087010", "140410")),
+    ("T_BATT", "2차전지",
+     ("283",),
+     ("373220", "006400", "003670", "086520", "247540", "066970", "348370",
+      "078600", "005070", "361610", "393890", "365340", "093370")),
+    ("T_PWR", "전력기기·원전",
+     ("306", "325", "312", "331"),
+     ("267260", "298040", "010120", "034020", "052690", "083650", "103590",
+      "033100", "001440", "062040", "000500")),
+    ("T_DEF", "방산·우주항공",
+     ("284",),
+     ("012450", "079550", "047810", "272210", "064350")),
+    ("T_SHIP", "조선·해양",
+     ("291",),
+     ("009540", "329180", "042660", "010140", "267250", "443060", "082740")),
+    ("T_AI", "AI·소프트웨어",
+     ("267", "287", "300"),
+     ("035420", "035720", "018260", "064400", "307950", "030520",
+      "053800", "041020", "377300")),
+    ("T_AUTO", "자동차·모빌리티",
+     ("273", "270"),
+     ("005380", "000270", "012330", "161390", "011210", "204320")),
+    ("T_FIN", "금융(은행·증권·보험)",
+     ("301", "321", "330", "315", "337", "319", "277"),
+     ("105560", "055550", "086790", "316140", "006800", "005940", "071050",
+      "032830", "000810")),
+    ("T_ENT", "엔터·게임·미디어",
+     ("263", "285", "310", "314"),
+     ("352820", "041510", "035900", "122870", "259960", "036570", "263750", "293490")),
+    ("T_CONSUMER", "뷰티·소비재·식품",
+     ("266", "274", "268", "309", "297", "298", "303", "302", "264", "328",
+      "265", "334", "275", "324", "339", "317", "290", "271", "308"),
+     ("090430", "278470", "003230", "271560", "097950", "004370", "282330",
+      "139480", "023530", "021240", "257720", "033780")),
+    ("T_LOG", "항공·해운·물류",
+     ("305", "326", "323", "329", "296"),
+     ("003490", "086280", "011200", "000120", "180640")),
+    ("T_MAT", "건설·화학·소재",
+     ("272", "279", "289", "320", "304", "322", "311", "318", "313", "295",
+      "276", "280"),
+     ("051910", "005490", "010130", "009830", "011170", "028260", "000720")),
+    ("T_MACH", "기계·산업재",
+     ("299",),
+     ("241560", "267270", "000490")),
+    ("T_TEL", "통신·네트워크",
+     ("333", "336", "292", "294"),
+     ("017670", "030200", "032640")),
+)
+
+SECTOR_NAME = {no: name for no, name, _inds, _codes in SECTOR_DEFS}
+SECTOR_INDUSTRIES = {no: tuple(inds) for no, _nm, inds, _c in SECTOR_DEFS}
+SECTOR_EXTRAS = {no: tuple(codes) for no, _nm, _i, codes in SECTOR_DEFS}
+SECTOR_ORDER = tuple(no for no, _nm, _i, _c in SECTOR_DEFS)
+
+# 로봇은 네이버 업종 어디에도 몰려 있지 않아(기계·전기제품·전자부품에 흩어짐)
+# 이름에 로봇·로보틱스가 들어가는 종목을 훑어볼 원천 업종을 따로 둔다.
+SECTOR_SCAN = {
+    "T_ROBOT": ("299", "282", "278", "267", "283", "270"),
+}
+
+# 이름 키워드보다 업종 분류를 우선하는 예외(이름만 로봇인 조선기자재 등)
+SECTOR_PIN = {
+    "059270": "T_MACH",        # 해성에어로보틱스 — 선박 해치·크레인
+    "140410": "T_BIO",         # 메지온 — 희귀질환 치료제(식품 업종에 들어 있음)
+}
+ROBOT_WORDS = ("로봇", "로보틱스", "코봇")
+
+# 네이버 업종 no → 섹터 (업종은 한 섹터에만 속한다)
+INDUSTRY_SECTOR = {}
+for _no, _nm, _inds, _codes in SECTOR_DEFS:
+    for _ind in _inds:
+        INDUSTRY_SECTOR[_ind] = _no
+
+# 종목 코드 → 섹터 (업종 매핑보다 우선하는 테마 덮어쓰기)
+CODE_SECTOR = {}
+for _no, _nm, _inds, _codes in SECTOR_DEFS:
+    for _code in _codes:
+        CODE_SECTOR[_code] = _no
+
+
+def sector_name(no):
+    """섹터 코드(T_ROBOT)의 표시명. 모르는 코드면 빈 문자열."""
+    return SECTOR_NAME.get(str(no or ""), "")
+
+
+def is_theme(no):
+    """통합 섹터 코드인가(네이버 업종 번호와 구분)."""
+    return str(no or "") in SECTOR_NAME
+
+
+def resolve(industry_no, code="", industry_name="", name=""):
+    """(네이버 업종, 종목) → (섹터코드, 섹터이름). 매핑이 없으면 원래 업종을 그대로 준다.
+
+    우선순위: 대표 테마 코드 → 고정 예외 → 이름 키워드(로봇·로보틱스) → 업종.
+    """
+    c = str(code or "").strip()
+    ind = str(industry_no or "").strip()
+    if c and c in CODE_SECTOR:
+        sec = CODE_SECTOR[c]
+        return sec, SECTOR_NAME[sec]
+    if c and c in SECTOR_PIN:
+        sec = SECTOR_PIN[c]
+        return sec, SECTOR_NAME[sec]
+    nm = str(name or "")
+    if nm and any(w in nm for w in ROBOT_WORDS):
+        return "T_ROBOT", SECTOR_NAME["T_ROBOT"]
+    if ind in INDUSTRY_SECTOR:
+        sec = INDUSTRY_SECTOR[ind]
+        return sec, SECTOR_NAME[sec]
+    return ind, industry_name or ""
+
+
+def sector_of(industry_no, code="", name=""):
+    """섹터 코드만 필요할 때."""
+    return resolve(industry_no, code, "", name)[0]
+
+
+def overridden(code, name=""):
+    """원래 업종 목록에서 빼야 하는 종목인가 — 다른 섹터로 덮어쓴 종목."""
+    c = str(code or "")
+    if c and (c in CODE_SECTOR or c in SECTOR_PIN):
+        return True
+    nm = str(name or "")
+    return bool(nm) and any(w in nm for w in ROBOT_WORDS)
+
+
 # ------------------------------------------------------------------ 수집(네트워크)
 def session(requests_mod):
     s = requests_mod.Session()
@@ -176,6 +324,8 @@ def _load_stock_data(conn):
         bars = list(reversed(bars))
         flows = conn.execute("SELECT date,frgn,organ,indiv,close FROM flows WHERE code=? "
                              "ORDER BY date DESC LIMIT 20", (code,)).fetchall()
+        sec_no, sec_nm = resolve(r["industry_no"], code, r["industry_name"] or "",
+                                 r["name"] or "")
         stocks.append({
             "code": code, "name": r["name"], "market": r["market"],
             "price": r["price"], "change_pct": r["change_pct"],
@@ -183,6 +333,7 @@ def _load_stock_data(conn):
             "market_value": r["market_value"] or 0,
             "industry_no": str(r["industry_no"] or ""),
             "industry_name": r["industry_name"] or "",
+            "sector_no": sec_no, "sector_name": sec_nm,
             "closes": [b["close"] for b in bars],
             "vols": [b["volume"] or 0 for b in bars],
             "flows": [dict(f) for f in flows],
@@ -265,14 +416,41 @@ def _pct_rank(value, values):
     return (value - lo) / (hi - lo) * 100.0
 
 
+def _day_change(members):
+    """섹터 당일 등락률(%) — 시가총액 가중. 네이버 업종 요약이 없을 때(통합 섹터) 쓴다."""
+    total_w = 0.0
+    acc = 0.0
+    for m in members:
+        w = m.get("market_value") or 0
+        if w <= 0:
+            w = 1.0
+        acc += (m.get("change_pct") or 0.0) * w
+        total_w += w
+    if total_w <= 0:
+        return None
+    return round(acc / total_w, 2)
+
+
+def _sector_universe(no, groups):
+    """섹터에 묶인 네이버 업종의 전체 종목 수(분석 대상이 아닌 종목 포함)."""
+    inds = SECTOR_INDUSTRIES.get(no) or ()
+    total = 0
+    for ind in inds:
+        total += int((groups.get(ind) or {}).get("total") or 0)
+    return total + len(SECTOR_EXTRAS.get(no) or ())
+
+
 def build_sector_stats(conn, groups, trade_date, log=print, min_members=3):
-    """업종별 강세·약세 점수와 대장주를 계산한다."""
+    """연관 섹터별 강세·약세 점수와 대장주를 계산한다.
+
+    종목은 네이버 업종이 아니라 통합 섹터(로봇·제약·바이오·2차전지 …)로 묶인다.
+    """
     stocks = _load_stock_data(conn)
     by_no = {}
     for s in stocks:
-        if not s["industry_no"]:
+        if not s["sector_no"]:
             continue
-        by_no.setdefault(s["industry_no"], []).append(s)
+        by_no.setdefault(s["sector_no"], []).append(s)
 
     scores = {r["code"]: r["score"] for r in
               conn.execute("SELECT code,score FROM analysis").fetchall()}
@@ -280,6 +458,7 @@ def build_sector_stats(conn, groups, trade_date, log=print, min_members=3):
     raw = []
     for no, members in by_no.items():
         g = groups.get(no) or {}
+        theme = is_theme(no)
         stat = [_flow_stats(m) for m in members]
         f5 = sum(x["foreign5"] + x["organ5"] for x in stat)
         o20 = sum(x["organ20"] for x in stat)
@@ -294,12 +473,16 @@ def build_sector_stats(conn, groups, trade_date, log=print, min_members=3):
         breadth = up / len(members) * 100.0
         news, npos, nneg = _news_stats(conn, [m["code"] for m in members], trade_date)
         flow_intensity = (f5 / (turn5 * 5) * 100.0) if turn5 > 0 else 0.0
+        day_chg = g.get("chg") if g else _day_change(members)
         raw.append({
-            "no": no, "name": (g.get("name") or members[0]["industry_name"]
+            "no": no, "name": (SECTOR_NAME.get(no) or g.get("name")
+                               or members[0]["industry_name"]
                                or members[0]["industry_no"]),
             "members": members, "n": len(members),
-            "day_chg": g.get("chg"), "day_rise": g.get("rise"),
-            "day_fall": g.get("fall"), "naver_total": g.get("total"),
+            "day_chg": day_chg, "day_rise": g.get("rise"),
+            "day_fall": g.get("fall"),
+            "naver_total": (g.get("total") if g else None)
+            or (_sector_universe(no, groups) if theme else None),
             "ret1": ret1, "ret5": ret5, "ret20": ret20,
             "foreign5": f5, "foreign20": f20, "flow5": f5,
             "flow20": f20 + o20, "organ20": o20,
@@ -376,7 +559,8 @@ def build_sector_stats(conn, groups, trade_date, log=print, min_members=3):
             "flow5": round(r["flow5"], 0), "flow20": round(r["flow20"], 0),
             "value_growth": round(r["value_growth"], 0),
             "news": r["news"], "breadth": round(r["breadth"], 0),
-            "n": r["n"], "leaders": leaders(r), "reason": reason,
+            "n": r["n"], "u": int(r["naver_total"] or r["n"]),
+            "leaders": leaders(r), "reason": reason,
         }
 
     strong, weak = [], []
@@ -391,11 +575,12 @@ def build_sector_stats(conn, groups, trade_date, log=print, min_members=3):
     all_row = [{"no": r["no"], "name": r["name"], "score": r["score"],
                 "day_chg": round(r["day_chg"], 2) if r["day_chg"] is not None else None,
                 "ret5": round(r["ret5"] or 0, 1), "flow5": round(r["flow5"], 0),
-                "n": r["n"]} for r in ranked]
+                "n": r["n"], "u": int(r["naver_total"] or r["n"])} for r in ranked]
     all_row += [{"no": r["no"], "name": r["name"], "score": None,
                  "day_chg": round(r["day_chg"], 2) if r["day_chg"] is not None else None,
                  "ret5": round(r["ret5"] or 0, 1) if r["ret5"] is not None else None,
-                 "flow5": round(r["flow5"], 0), "n": r["n"]}
+                 "flow5": round(r["flow5"], 0), "n": r["n"],
+                 "u": int(r["naver_total"] or r["n"])}
                 for r in raw if r["score"] is None]
 
     log("    섹터 %d개 (점수 산출 %d개) · 강세 %s / 약세 %s" % (
