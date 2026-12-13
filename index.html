@@ -457,6 +457,75 @@
               font-variant-numeric:tabular-nums}
   .mastrip .g{font-size:10.5px; font-weight:700; font-variant-numeric:tabular-nums}
 
+  /* ---------------- chart toolbar: zoom / pan / fullscreen ---------------- */
+  .ch-bar{display:flex; align-items:center; gap:6px; flex-wrap:wrap; padding:0 16px 6px}
+  .chz{display:flex; gap:2px; background:var(--sunk); border-radius:10px; padding:4px 3px}
+  .chb{flex:0 0 auto; height:24px; min-width:30px; padding:0 9px; border-radius:8px;
+       font-size:14px; font-weight:800; line-height:1; color:var(--ink2);
+       display:flex; align-items:center; justify-content:center}
+  .chb:active{background:var(--card); color:var(--ink)}
+  .chb[disabled]{opacity:.3}
+  .chb.wide{margin-left:auto; height:28px; padding:0 11px; font-size:11.5px; font-weight:700;
+            border:1px solid var(--line); border-radius:10px; background:var(--card); color:var(--ink2)}
+  .chb.wide:active{background:var(--sunk)}
+  .ch-range{font-size:11px; font-weight:700; color:var(--muted); white-space:nowrap;
+            font-variant-numeric:tabular-nums; padding-left:2px}
+  .ch-tog{display:flex; align-items:center; gap:6px; flex-wrap:wrap; padding:0 16px 4px}
+  .ctog{height:23px; padding:0 10px; border-radius:20px; border:1px solid var(--line);
+        background:var(--card); font-size:11px; font-weight:700; color:var(--dim); white-space:nowrap}
+  .ctog.on{background:var(--accent-bg); border-color:transparent; color:var(--accent2)}
+  .chart-wrap canvas{cursor:crosshair}
+
+  /* ---------------- fullscreen chart overlay ---------------- */
+  .cfs{position:fixed; top:0; left:0; width:100vw; height:100vh; height:100dvh; z-index:92;
+       background:var(--bg); display:none; flex-direction:column; overscroll-behavior:contain}
+  .cfs.open{display:flex}
+  .cfs-hd{flex:0 0 auto; display:flex; align-items:center; gap:8px;
+          padding:calc(6px + env(safe-area-inset-top)) 12px 6px; border-bottom:1px solid var(--line2)}
+  .cfs-ttl{flex:1 1 auto; min-width:0}
+  .cfs-ttl b{display:block; font-size:13.5px; font-weight:800; letter-spacing:-.03em;
+             white-space:nowrap; overflow:hidden; text-overflow:ellipsis}
+  .cfs-ttl span{display:block; font-size:10.5px; color:var(--muted); margin-top:1px;
+                white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
+                font-variant-numeric:tabular-nums}
+  .cfs-rot{flex:0 0 auto; height:30px; padding:0 10px; border-radius:10px; background:var(--sunk);
+           font-size:11.5px; font-weight:700; color:var(--ink2); white-space:nowrap}
+  .cfs-rot.on{background:var(--accent-bg); color:var(--accent2)}
+  .cfs-x{flex:0 0 auto; width:32px; height:32px; border-radius:10px; background:var(--sunk);
+         display:flex; align-items:center; justify-content:center; font-size:14px; color:var(--ink2)}
+  .cfs-tfs{margin:6px 12px 0}
+  .cfs-bar{display:flex; align-items:center; gap:6px; flex-wrap:wrap; padding:5px 12px 6px}
+  .cfs-wrap{flex:1 1 auto; min-height:0; position:relative; display:flex; padding:0 2px 0}
+  .cfs-wrap canvas{width:100%; height:100%; display:block; touch-action:none; cursor:crosshair}
+  .cfs-lg{flex:0 0 auto; display:flex; gap:10px; flex-wrap:wrap; align-items:center;
+          padding:3px 12px calc(6px + env(safe-area-inset-bottom));
+          font-size:10.5px; color:var(--muted); border-top:1px solid var(--line2)}
+  .cfs-lg i{font-style:normal}
+  .cfs-lg span{display:flex; align-items:center; gap:4px}
+  .cfs .ohlc{left:6px; top:4px; max-width:calc(100% - 22px); white-space:normal; line-height:1.35}
+  /* compact controls while the fullscreen chart is rotated */
+  .cfs[data-rot="1"] .cfs-hd, .cfs[data-rot="-1"] .cfs-hd{padding:2px 8px}
+  .cfs[data-rot="1"] .cfs-ttl b, .cfs[data-rot="-1"] .cfs-ttl b{font-size:12px}
+  .cfs[data-rot="1"] .cfs-ttl span, .cfs[data-rot="-1"] .cfs-ttl span{font-size:10px}
+  .cfs[data-rot="1"] .cfs-tfs, .cfs[data-rot="-1"] .cfs-tfs{margin:2px 8px 0}
+  .cfs[data-rot="1"] .tf, .cfs[data-rot="-1"] .tf{height:26px; font-size:11.5px}
+  .cfs[data-rot="1"] .cfs-bar, .cfs[data-rot="-1"] .cfs-bar{padding:2px 8px 3px}
+  .cfs[data-rot="1"] .cfs-lg, .cfs[data-rot="-1"] .cfs-lg{padding:2px 8px}
+  @media (max-width:400px){
+    .ch-bar{padding:0 12px 6px} .ch-tog{padding:0 12px 4px}
+    .chb.wide{font-size:11px; padding:0 9px}
+  }
+  /* short (landscape) screens: give the chart the height */
+  @media (max-height:440px){
+    .cfs-hd{padding:1px 10px}
+    .cfs-ttl b{font-size:12px}
+    .cfs-ttl span{font-size:9.5px}
+    .cfs-tfs{margin:2px 10px 0}
+    .cfs .tf{height:26px; font-size:11.5px}
+    .cfs-bar{padding:2px 10px 3px}
+    .cfs-lg{padding:2px 10px; font-size:10px}
+  }
+
   /* 4-cell trade plan */
   .plan4{display:grid; grid-template-columns:1fr 1fr; gap:1px; background:var(--line2);
          border:1px solid var(--line); border-radius:var(--r); overflow:hidden;
@@ -1063,7 +1132,8 @@
     tab:"top", style:"all", sub:"mtf", gopen:false,
     load:D, watch:{}, uniq:0, sector:null,
     tf:"day", series:null, sc:null, openPrice:null, openCode:null, dat:null,
-    tk:"all", tkLimit:3, tkOpen:true, recs:null, recsFail:false
+    tk:"all", tkLimit:3, tkOpen:true, recs:null, recsFail:false,
+    liveCards:{}, watchTry:{}
   };
 
   /* ---------------- utils ---------------- */
@@ -1785,6 +1855,7 @@
       $("sec-desc").textContent=TAB_DESC.watch;
       el.innerHTML=watchCards();
       $("sec-c").textContent=all.length+"종목";
+      fillEmptyWatch(all);
       return;
     }
     if(state.style==="day_trade"){
@@ -1906,11 +1977,64 @@
     }
   });
 
+  function cardFromReport(a){
+    a=a||{};
+    var sc=a.scenario||{}, mtf=a.mtf||{}, mlp=a.mlp||{};
+    return {code:a.code, name:a.name, market:a.market, price:a.price, chg:a.change_pct,
+      score:a.score, ind:a.industry||"",
+      buy_lo:sc.buy_lo, buy_hi:sc.buy_hi, target:sc.target1, exp:sc.expected_return,
+      stop:sc.stop, rr:sc.rr, stance:sc.stance, summary:a.summary,
+      tags:a.tags||[], mtf_badge:mtf.badge, mtf_score:mtf.score, mlp_p:mlp.prob_up5};
+  }
+
+  function wlStore(code, c, prevAdded, prevTags){
+    wlSet(code,{code:code,name:c.name,market:c.market,price:c.price,chg:c.chg,score:c.score,
+      ind:c.ind||"",buy_lo:c.buy_lo,buy_hi:c.buy_hi,target:c.target,exp:c.exp,stop:c.stop,rr:c.rr,
+      stance:c.stance,summary:c.summary,tags:(prevTags||c.tags||[]),
+      mtf_badge:c.mtf_badge,mtf_score:c.mtf_score,mlp_p:c.mlp_p,added:prevAdded||Date.now()});
+  }
+
+  /* fill watchlist entries that were saved before the report was known (price=null) */
+  function fillEmptyWatch(items){
+    if(state.watchFill) return;
+    var todo=(items||[]).filter(function(w){
+      return w && w.code && w.price==null && !state.watchTry[w.code];
+    });
+    if(!todo.length) return;
+    state.watchFill=true;
+    var left=todo.length, changed=false;
+    todo.forEach(function(w){
+      state.watchTry[w.code]=Date.now();
+      fetch("api/stock/"+encodeURIComponent(w.code)).then(function(r){
+        return r.ok?r.json():null;
+      }).then(function(dat){
+        var a=dat&&dat.report;
+        if(a && a.code){
+          var c=cardFromReport(a);
+          state.liveCards[a.code]=c;
+          var ex=wlGet(w.code)||{};
+          wlStore(w.code, c, ex.added, ex.tags);
+          changed=true;
+        }
+      }).catch(function(){}).then(function(){
+        left--;
+        if(left<=0){
+          state.watchFill=false;
+          state.watch=wlKeys();
+          if(changed && state.tab==="watch") renderList();
+        }
+      });
+    });
+  }
+
   function toggleStar(code){
     var cur=wlGet(code);
     if(cur){ wlDel(code); }
     else{
       var d=state.load||{}, c=(d.stocks||{})[code];
+      if(!c && state.liveCards) c=state.liveCards[code];
+      if(!c && state.dat && state.dat.report && state.dat.report.code===code)
+        c=cardFromReport(state.dat.report);
       if(!c){
         var w=wlAll().filter(function(x){return x.code===code;})[0];
         c = w || {code:code,name:code};
@@ -1968,6 +2092,7 @@
   var sheet=$("sheet"), shBody=$("sh-body"), shIn=$("sh-in");
 
   function closeSheet(){
+    try{ closeFs(); }catch(e){}
     sheet.classList.remove("open");
     state.openCode=null;
     chartState=null;
@@ -1977,7 +2102,10 @@
   /* wide screens: the modal closes on backdrop tap and on Escape */
   sheet.addEventListener("click",function(e){ if(e.target===sheet) closeSheet(); });
   document.addEventListener("keydown",function(e){
-    if((e.key==="Escape"||e.keyCode===27) && sheet.classList.contains("open")) closeSheet();
+    if(e.key==="Escape"||e.keyCode===27){
+      if(fsOn){ closeFs(); return; }
+      if(sheet.classList.contains("open")) closeSheet();
+    }
   });
 
   function syncStarBtn(){
@@ -2026,6 +2154,19 @@
         '<button class="tf" data-tf="week">주봉</button>'+
         '<button class="tf" data-tf="month">월봉</button>'+
         '<button class="tf" data-tf="year">년봉</button>'+
+      '</div>'+
+      '<div class="ch-bar">'+
+        '<div class="chz">'+
+          '<button class="chb" type="button" data-zoom="out" aria-label="축소" title="축소">−</button>'+
+          '<button class="chb" type="button" data-zoom="in" aria-label="확대" title="확대">+</button>'+
+          '<button class="chb" type="button" data-zoom="reset" aria-label="전체 봉 보기" title="전체 보기">↺</button>'+
+        '</div>'+
+        '<span class="ch-range" id="ch-range">-</span>'+
+        '<button class="chb wide" type="button" id="ch-full" aria-label="차트 크게 보기">⛶ 크게 보기</button>'+
+      '</div>'+
+      '<div class="ch-tog">'+
+        '<button class="ctog on" type="button" data-tog="ma">이평선</button>'+
+        '<button class="ctog on" type="button" data-tog="lines">매수·목표·손절</button>'+
       '</div>'+
       '<div class="chart-wrap"><canvas id="cv" height="240"></canvas><div class="ohlc" id="ohlc"></div></div>'+
       '<div class="legend" id="chart-legend"></div>'+
@@ -2082,6 +2223,12 @@
     state.dat=dat;
     var a=dat.report||{}, sc=a.scenario||{};
     state.openCode=a.code||state.openCode;
+    if(a.code){
+      var live=cardFromReport(a);
+      state.liveCards[a.code]=live;
+      var prev=wlGet(a.code);
+      if(prev){ wlStore(a.code, live, prev.added, prev.tags); state.watch=wlKeys(); }
+    }
     $("sh-name").innerHTML='<span class="t">'+esc(a.name||"")+'</span><small>'+esc(a.market||"")+'</small>'+
       (a.live?'<span class="live-tag">실시간</span>':'');
     $("sh-meta").textContent=(a.code||"")+(a.industry?" · "+a.industry:"")+
@@ -2600,52 +2747,382 @@
     }).join("");
   }
 
-  function bindCanvas(cv){
-    if(!cv||cv._bound) return;
-    cv._bound=true;
-    var move=function(ev){
-      if(!chartState) return;
-      var r=cv.getBoundingClientRect();
-      var x=(ev.touches?ev.touches[0].clientX:ev.clientX)-r.left;
-      var w=cv.clientWidth, padR=52, padL=6;
-      var plot=w-padL-padR;
-      var i=Math.round((x-padL)/plot*chartState.bars.length-0.5);
-      i=Math.max(0,Math.min(chartState.bars.length-1,i));
-      chartState.idx=i; paint();
-    };
-    cv.addEventListener("touchstart",move,{passive:true});
-    cv.addEventListener("touchmove",move,{passive:true});
-    cv.addEventListener("touchend",function(){ if(chartState){chartState.idx=null; paint();} },{passive:true});
-    cv.addEventListener("mousemove",move);
-    cv.addEventListener("mouseleave",function(){ if(chartState){chartState.idx=null; paint();} });
-    if(!window._chartResize){
-      window._chartResize=true;
-      window.addEventListener("resize",function(){ if(chartState) paint(); });
+  var MIN_BARS=12, DEFAULT_BARS=100;
+  var fsOn=false, fsRot=0, fsAspect=false;
+
+  function clampN(v,a,b){ return v<a?a:(v>b?b:v); }
+
+  function plotGeom(W){
+    var padL=6, padR=(W<430?46:56);
+    return {padL:padL, padR:padR, plotW:Math.max(12,W-padL-padR)};
+  }
+
+  function chartLegendHTML(cfg, sc){
+    sc=sc||{};
+    return cfg.mas.map(function(m){
+        return '<span><i style="color:'+m[1]+'">━</i>MA'+m[0]+'</span>';
+      }).join("")+
+      '<span><i style="color:var(--up)">┅</i>목표 '+won(sc.target1)+'</span>'+
+      '<span><i style="color:var(--gold)">┅</i>매수구간</span>'+
+      '<span><i style="color:var(--down)">┅</i>손절 '+won(sc.stop)+'</span>';
+  }
+
+  /* ---------------- fullscreen chart overlay ---------------- */
+  function ensureFs(){
+    if($("chart-fs")) return;
+    var d=document.createElement("section");
+    d.id="chart-fs";
+    d.className="cfs";
+    d.setAttribute("role","dialog");
+    d.setAttribute("aria-modal","true");
+    d.innerHTML=
+      '<div class="cfs-hd">'+
+        '<div class="cfs-ttl"><b id="cfs-name">-</b><span id="cfs-meta">-</span></div>'+
+        '<button class="cfs-rot" id="cfs-rot" type="button" title="화면을 가로로 돌려 보기">🔄 가로 모드</button>'+
+        '<button class="cfs-x" id="cfs-close" type="button" aria-label="전체화면 닫기">✕</button>'+
+      '</div>'+
+      '<div class="tfs cfs-tfs" id="cfs-tfs">'+
+        '<button class="tf on" type="button" data-tf="day">일봉</button>'+
+        '<button class="tf" type="button" data-tf="week">주봉</button>'+
+        '<button class="tf" type="button" data-tf="month">월봉</button>'+
+        '<button class="tf" type="button" data-tf="year">년봉</button>'+
+      '</div>'+
+      '<div class="cfs-bar">'+
+        '<div class="chz">'+
+          '<button class="chb" type="button" data-zoom="out" aria-label="축소" title="축소">−</button>'+
+          '<button class="chb" type="button" data-zoom="in" aria-label="확대" title="확대">+</button>'+
+          '<button class="chb" type="button" data-zoom="reset" aria-label="전체 봉 보기" title="전체 보기">↺</button>'+
+        '</div>'+
+        '<span class="ch-range" id="cfs-range">-</span>'+
+        '<button class="ctog on" type="button" data-tog="ma">이평선</button>'+
+        '<button class="ctog on" type="button" data-tog="lines">매매선</button>'+
+      '</div>'+
+      '<div class="cfs-wrap"><canvas id="fscv"></canvas><div class="ohlc" id="fs-ohlc"></div></div>'+
+      '<div class="cfs-lg" id="cfs-legend"></div>';
+    document.body.appendChild(d);
+    d.addEventListener("click",function(e){
+      var el=e.target&&e.target.closest?e.target.closest("[data-zoom],[data-tog],[data-tf],#cfs-close,#cfs-rot"):null;
+      if(!el) return;
+      if(el.id==="cfs-close"){ closeFs(); return; }
+      if(el.id==="cfs-rot"){
+        fsRot=(fsRot===0?1:(fsRot===1?-1:0));
+        applyFsGeom();
+        if(chartState){ chartState.idx=null; }
+        requestAnimationFrame(function(){ paint(); });
+        return;
+      }
+      if(el.hasAttribute("data-tf")){ showTf(el.getAttribute("data-tf")); return; }
+      if(el.hasAttribute("data-zoom")){ zoomStep(el.getAttribute("data-zoom")); return; }
+      toggleTog(el.getAttribute("data-tog"));
+    });
+  }
+
+  function applyFsGeom(){
+    var fs=$("chart-fs"); if(!fs) return;
+    var cv=$("fscv");
+    var W=window.innerWidth, H=window.innerHeight;
+    fs.setAttribute("data-rot",String(fsRot));
+    if(fsRot){
+      fs.style.width=H+"px"; fs.style.height=W+"px";
+      fs.style.left="0px"; fs.style.top="0px";
+      fs.style.transformOrigin="top left";
+      fs.style.transform=(fsRot===1)
+        ? "rotate(90deg) translateY(-"+W+"px)"
+        : "translateY("+H+"px) rotate(-90deg)";
+      fsAspect=(W>H);
+      if(cv) cv._rot=fsRot;
+    }else{
+      fs.style.width=""; fs.style.height="";
+      fs.style.left=""; fs.style.top="";
+      fs.style.transform=""; fs.style.transformOrigin="";
+      if(cv) cv._rot=0;
+    }
+    syncRotBtn();
+  }
+
+  function syncRotBtn(){
+    var b=$("cfs-rot"); if(!b) return;
+    b.classList.toggle("on",!!fsRot);
+    b.setAttribute("data-rot",String(fsRot||0));
+    b.textContent=(fsRot===0)?"🔄 가로 모드":(fsRot===1?"🔄 반대로 보기":"🔄 세로로 보기");
+  }
+
+  function openFs(){
+    var s=chartState; if(!s||!s.total) return;
+    ensureFs();
+    var fs=$("chart-fs");
+    fsOn=true; fsRot=0;
+    fs.classList.add("open");
+    applyFsGeom();
+    var a=(state.dat&&state.dat.report)||{};
+    var nm=$("cfs-name"); if(nm) nm.textContent=a.name||a.code||"";
+    var met=$("cfs-meta");
+    if(met) met.textContent=(a.code||"")+(a.market?" · "+a.market:"")+" · "+((TF[s.tf]||TF.day).name);
+    var cv=$("fscv");
+    s.cv=cv; s.ohId="fs-ohlc"; s.fill=true; s.idx=null;
+    [].forEach.call(document.querySelectorAll("#cfs-tfs .tf"),function(b){
+      b.classList.toggle("on", b.getAttribute("data-tf")===s.tf);
+    });
+    var lg=$("cfs-legend"); if(lg) lg.innerHTML=chartLegendHTML(TF[s.tf]||TF.day,s.sc||{});
+    bindCanvas(cv);
+    syncTogBtns();
+    paint();
+    requestAnimationFrame(function(){ if(fsOn){ applyFsGeom(); paint(); } });
+  }
+
+  function closeFs(){
+    var fs=$("chart-fs");
+    fsOn=false; fsRot=0;
+    if(fs){
+      fs.classList.remove("open");
+      fs.style.width=""; fs.style.height="";
+      fs.style.left=""; fs.style.top="";
+      fs.style.transform=""; fs.style.transformOrigin="";
+      var rot=$("cfs-rot"); if(rot) rot.classList.remove("on");
+    }
+    if(chartState){
+      var cv=$("cv");
+      chartState.fill=false; chartState.idx=null;
+      if(cv){ chartState.cv=cv; chartState.ohId="ohlc"; bindCanvas(cv); }
+      paint();
     }
   }
 
+  /* ---------------- zoom / pan ---------------- */
+  function zoomAt(cx, factor){
+    var s=chartState; if(!s||!s.total) return;
+    var cv=s.cv; var W=(cv&&cv.clientWidth)||320, geo=plotGeom(W);
+    var total=s.total, minV=Math.min(MIN_BARS,total);
+    var nv=clampN(Math.round(s.vis*factor), minV, total);
+    if(nv===s.vis) return;
+    var start=s.end-s.vis;
+    var rel=clampN((cx-geo.padL)/geo.plotW,0,1);
+    var anchor=start+rel*s.vis;
+    var ns=clampN(Math.round(anchor-rel*nv), 0, Math.max(0,total-nv));
+    s.vis=nv; s.end=ns+nv;
+    if(s.vis>=total){ s.end=total; }
+    paint();
+  }
+
+  function zoomStep(kind){
+    var s=chartState; if(!s||!s.total) return;
+    if(kind==="reset"){ s.vis=s.total; s.end=s.total; s.idx=null; paint(); return; }
+    var cv=s.cv; var W=(cv&&cv.clientWidth)||320;
+    zoomAt(W/2, kind==="in"?0.68:(1/0.68));
+  }
+
+  function toggleTog(k){
+    var s=chartState; if(!s) return;
+    if(k==="ma") s.masOn=!(s.masOn!==false);
+    else s.linesOn=!(s.linesOn!==false);
+    syncTogBtns(); paint();
+  }
+
+  function syncTogBtns(){
+    var s=chartState||{masOn:true,linesOn:true};
+    [].forEach.call(document.querySelectorAll("[data-tog]"),function(b){
+      var k=b.getAttribute("data-tog");
+      b.classList.toggle("on", k==="ma" ? s.masOn!==false : s.linesOn!==false);
+    });
+  }
+
+  function updateRange(){
+    var s=chartState; if(!s) return;
+    var t="";
+    if(s.total){
+      if(s.vis>=s.total) t="전체 "+s.total+"봉";
+      else if(s.end>=s.total) t="최근 "+s.vis+"봉";
+      else t=s.vis+"봉 · "+((s.end-s.vis)+1)+"~"+s.end;
+    }
+    ["ch-range","cfs-range"].forEach(function(id){
+      var el=$(id); if(el && el.textContent!==t) el.textContent=t;
+    });
+    var minV=Math.min(MIN_BARS,s.total||0);
+    var zin=!!(s.total && s.vis>minV);
+    var zout=!!(s.total && s.vis<s.total);
+    var zres=!!(s.total && (s.vis<s.total || s.end<s.total));
+    [].forEach.call(document.querySelectorAll('[data-zoom="in"]'),function(b){ b.disabled=!zin; });
+    [].forEach.call(document.querySelectorAll('[data-zoom="out"]'),function(b){ b.disabled=!zout; });
+    [].forEach.call(document.querySelectorAll('[data-zoom="reset"]'),function(b){ b.disabled=!zres; });
+  }
+
+  /* ---------------- pointer / gesture binding ---------------- */
+  function bindCanvas(cv){
+    if(!cv||cv._bound) return;
+    cv._bound=true;
+
+    function local(ev){
+      var r=cv.getBoundingClientRect();
+      var cx=(ev.touches&&ev.touches.length)?ev.touches[0].clientX:ev.clientX;
+      var cy=(ev.touches&&ev.touches.length)?ev.touches[0].clientY:ev.clientY;
+      var x=cx-r.left, y=cy-r.top;
+      if(cv._rot===1){
+        /* rotate(90deg): localX runs down the screen, localY runs right-to-left */
+        x=cy-r.top; y=r.right-cx;
+      }else if(cv._rot===-1){
+        /* rotate(-90deg): localX runs up the screen, localY runs left-to-right */
+        x=r.bottom-cy; y=cx-r.left;
+      }
+      return {x:x,y:y};
+    }
+    function idxAt(x){
+      var s=chartState; if(!s) return null;
+      var W=cv.clientWidth||320, geo=plotGeom(W);
+      var slot=geo.plotW/s.vis;
+      var i=(s.end-s.vis)+Math.floor((x-geo.padL)/slot);
+      return clampN(i, s.end-s.vis, Math.max(s.end-s.vis, s.end-1));
+    }
+    function setIdx(x){
+      var s=chartState; if(!s) return;
+      s.idx=idxAt(x); paint();
+    }
+    function panPx(dx, baseEnd){
+      var s=chartState; if(!s) return;
+      var W=cv.clientWidth||320, geo=plotGeom(W);
+      var slot=geo.plotW/s.vis;
+      var ne=clampN(Math.round(baseEnd-dx/slot), s.vis, s.total);
+      if(ne!==s.end){ s.idx=null; s.end=ne; paint(); }
+    }
+    function tdist(t){
+      var dx=t[0].clientX-t[1].clientX, dy=t[0].clientY-t[1].clientY;
+      return Math.sqrt(dx*dx+dy*dy)||1;
+    }
+
+    var drag=null, pinch=null;
+
+    cv.addEventListener("touchstart",function(ev){
+      if(!chartState) return;
+      cv._tt=Date.now();
+      if(ev.touches.length>=2){
+        pinch={d:tdist(ev.touches)}; drag=null;
+        chartState.idx=null; paint(); return;
+      }
+      var p=local(ev);
+      drag={x0:p.x, y0:p.y, end0:chartState.end, moved:false};
+      setIdx(p.x);
+    },{passive:true});
+
+    cv.addEventListener("touchmove",function(ev){
+      if(!chartState) return;
+      if(ev.touches.length>=2){
+        if(ev.cancelable) ev.preventDefault();
+        if(!pinch) pinch={d:tdist(ev.touches)};
+        var d=tdist(ev.touches);
+        var f=clampN(pinch.d/(d||1),0.55,1.8);
+        pinch.d=d;
+        var mx=(ev.touches[0].clientX+ev.touches[1].clientX)/2;
+        var my=(ev.touches[0].clientY+ev.touches[1].clientY)/2;
+        zoomAt(local({clientX:mx,clientY:my}).x, f);
+        return;
+      }
+      if(!drag) return;
+      var p=local(ev);
+      var dx=p.x-drag.x0, dy=p.y-(drag.y0==null?p.y:drag.y0);
+      if(!drag.moved && Math.abs(dx)<6) return;
+      if(!drag.moved && Math.abs(dy)>Math.abs(dx)*1.15) return;
+      if(Math.abs(dx)>5){ drag.moved=true; panPx(dx, drag.end0); }
+    },{passive:false});
+
+    cv.addEventListener("touchend",function(ev){
+      if(!chartState) return;
+      if(!ev.touches||!ev.touches.length){ pinch=null; drag=null; }
+      else if(ev.touches.length===1){ pinch=null; drag=null; }
+    },{passive:true});
+    cv.addEventListener("touchcancel",function(){ pinch=null; drag=null; },{passive:true});
+
+    cv.addEventListener("mousedown",function(ev){
+      if(!chartState) return;
+      if(cv._tt && Date.now()-cv._tt<800) return;
+      var p=local(ev);
+      drag={x0:p.x, y0:p.y, end0:chartState.end, moved:false};
+      setIdx(p.x);
+      if(ev.cancelable) ev.preventDefault();
+    });
+    cv.addEventListener("mousemove",function(ev){
+      if(!chartState) return;
+      if(cv._tt && Date.now()-cv._tt<800) return;
+      if(drag){
+        var p=local(ev);
+        if(Math.abs(p.x-drag.x0)>3){ drag.moved=true; panPx(p.x-drag.x0, drag.end0); }
+        return;
+      }
+      setIdx(local(ev).x);
+    });
+    cv.addEventListener("mouseup",function(){ drag=null; });
+    cv.addEventListener("mouseleave",function(){
+      drag=null;
+      if(chartState && !(cv._tt && Date.now()-cv._tt<800)){
+        chartState.idx=null; paint();
+      }
+    });
+    cv.addEventListener("wheel",function(ev){
+      if(!chartState) return;
+      if(!(fsOn || ev.ctrlKey || ev.metaKey)) return;
+      if(ev.cancelable) ev.preventDefault();
+      zoomAt(local(ev).x, ev.deltaY>0?1.18:0.85);
+    },{passive:false});
+    cv.addEventListener("dblclick",function(){ zoomStep("reset"); });
+
+    if(!window._chartResize){
+      window._chartResize=true;
+      window.addEventListener("resize",function(){
+        if(!chartState) return;
+        if(fsOn){
+          /* the device itself was turned: drop the CSS rotation so nothing ends up sideways */
+          if(fsRot && (window.innerWidth>window.innerHeight)!==fsAspect) fsRot=0;
+          applyFsGeom();
+        }
+        paint();
+      });
+      window.addEventListener("orientationchange",function(){
+        if(!chartState) return;
+        setTimeout(function(){
+          if(fsOn && fsRot){ fsRot=0; applyFsGeom(); }
+          if(fsOn) applyFsGeom();
+          paint();
+        },260);
+      });
+      if(window.visualViewport){
+        window.visualViewport.addEventListener("resize",function(){
+          if(!chartState) return;
+          if(fsOn){ applyFsGeom(); paint(); }
+        });
+      }
+    }
+  }
+
+  /* ---------------- timeframe switch ---------------- */
   function showTf(tf){
     var s=state.series&&state.series[tf];
     if(!s||!s.bars||!s.bars.length){ tf="day"; s=state.series&&state.series.day; }
     if(!s||!s.bars||!s.bars.length) return;
     state.tf=tf;
     var cfg=TF[tf]||TF.day, sc=state.sc||{};
-    [].forEach.call(document.querySelectorAll("#tfs .tf"),function(b){
+    var keepMas=(chartState&&chartState.masOn!=null)?chartState.masOn:true;
+    var keepLines=(chartState&&chartState.linesOn!=null)?chartState.linesOn:true;
+    [].forEach.call(document.querySelectorAll("#tfs .tf, #cfs-tfs .tf"),function(b){
       b.classList.toggle("on", b.getAttribute("data-tf")===tf);
     });
-    var cv=$("cv");
-    chartState={bars:s.bars, ma:s.ma||{}, sc:sc, tf:tf, mas:cfg.mas, cv:cv, idx:null};
+    var cv=fsOn?$("fscv"):$("cv");
+    if(!cv) cv=$("cv");
+    var total=s.bars.length;
+    var isFs=!!(fsOn && cv && cv.id==="fscv");
+    chartState={bars:s.bars, total:total, ma:s.ma||{}, sc:sc, tf:tf, mas:cfg.mas,
+      cv:cv, ohId:isFs?"fs-ohlc":"ohlc", idx:null, fill:isFs,
+      vis:Math.min(total,DEFAULT_BARS), end:total, masOn:keepMas, linesOn:keepLines};
     var hd=$("chart-hd"); if(hd) hd.textContent=cfg.name+" 차트";
-    var cnt=$("chart-n"); if(cnt) cnt.textContent=s.bars.length+cfg.unit;
-    var lg=$("chart-legend");
-    if(lg) lg.innerHTML=cfg.mas.map(function(m){
-        return '<span><i style="color:'+m[1]+'">━</i>MA'+m[0]+'</span>';
-      }).join("")+
-      '<span><i style="color:var(--up)">┅</i>목표 '+won(sc.target1)+'</span>'+
-      '<span><i style="color:var(--gold)">┅</i>매수구간</span>'+
-      '<span><i style="color:var(--down)">┅</i>손절 '+won(sc.stop)+'</span>';
+    var cnt=$("chart-n"); if(cnt) cnt.textContent=total+"봉";
+    var lg=chartLegendHTML(cfg, sc);
+    var l1=$("chart-legend"); if(l1) l1.innerHTML=lg;
+    var l2=$("cfs-legend"); if(l2) l2.innerHTML=lg;
+    var met=$("cfs-meta");
+    if(met && isFs){
+      var a=(state.dat&&state.dat.report)||{};
+      met.textContent=(a.code||"")+(a.market?" · "+a.market:"")+" · "+cfg.name;
+    }
     paintStrip(tf, s.ma||{}, state.openPrice);
-    bindCanvas(cv);
+    if(cv) bindCanvas(cv);
+    syncTogBtns();
     paint();
   }
 
@@ -2668,6 +3145,17 @@
         showTf(b.getAttribute("data-tf"));
       });
     }
+    var host=$("sh-in");
+    if(host && !host._toolsBound){
+      host._toolsBound=true;
+      host.addEventListener("click",function(e){
+        var el=e.target&&e.target.closest?e.target.closest("[data-zoom],[data-tog],#ch-full"):null;
+        if(!el) return;
+        if(el.id==="ch-full"){ openFs(); return; }
+        if(el.hasAttribute("data-zoom")){ zoomStep(el.getAttribute("data-zoom")); return; }
+        toggleTog(el.getAttribute("data-tog"));
+      });
+    }
     showTf("day");
   }
 
@@ -2676,11 +3164,22 @@
   function paint(){
     var s=chartState; if(!s) return;
     var cv=s.cv; if(!cv) return;
-    var bars=s.bars, ma=s.ma||{}, sc=s.sc||{};
+    var bars=s.bars||[], ma=s.ma||{}, sc=s.sc||{};
+    var total=bars.length; if(!total) return;
+    var vis=clampN(Math.round(s.vis||total),1,total);
+    var end=clampN(Math.round(s.end==null?total:s.end),vis,total);
+    var start=end-vis;
+    s.vis=vis; s.end=end;
+
     var dpr=Math.min(2.5, window.devicePixelRatio||1);
-    var W=cv.clientWidth||320, H=(W>=620?340:240);
+    var W=cv.clientWidth||320;
+    var H;
+    if(s.fill) H=Math.max(150, Math.round(cv.clientHeight||240));
+    else H=(W>=620?340:240);
+    cv._W=W; cv._H=H;
     cv.width=Math.round(W*dpr); cv.height=Math.round(H*dpr);
-    cv.style.height=H+"px";
+    if(!s.fill) cv.style.height=H+"px";
+    else cv.style.height="100%";
     var g=cv.getContext("2d"); if(!g) return;
     g.setTransform(dpr,0,0,dpr,0,0);
     g.clearRect(0,0,W,H);
@@ -2690,18 +3189,24 @@
     var cGold=css("--gold")||"#3182f6", cInk=css("--ink2")||"#4e5968";
     var cBuy=css("--buy")||cGold;
 
-    var padL=6, padR=52, padT=8, padB=16, volH=Math.round(H*0.17);
-    var plotW=W-padL-padR, priceH=H-padT-padB-volH-6;
+    var geo=plotGeom(W), padL=geo.padL, padR=geo.padR, plotW=geo.plotW;
+    var padT=10, padB=16, volH=Math.round(Math.min(H*0.17,90));
+    var priceH=Math.max(30, H-padT-padB-volH-6);
+    var slot=plotW/vis;
 
-    var hi=-1e9, lo=1e9, vmax=0;
-    bars.forEach(function(b){ hi=Math.max(hi,b[2]); lo=Math.min(lo,b[3]); vmax=Math.max(vmax,b[5]); });
-    [sc.target1,sc.stop,sc.buy_lo,sc.buy_hi].forEach(function(v){
-      if(v){ hi=Math.max(hi,v); lo=Math.min(lo,v); }
-    });
-    if(hi<lo){ hi=lo+1; }
+    var hi=-1e9, lo=1e9, vmax=0, i, b;
+    for(i=start;i<end;i++){
+      b=bars[i]; if(!b) continue;
+      if(b[2]>hi) hi=b[2];
+      if(b[3]<lo) lo=b[3];
+      if(b[5]>vmax) vmax=b[5];
+    }
+    if(hi<=-1e9){ hi=1; lo=0; }
+    if(!(hi>lo)) hi=lo+1;
     var pad=(hi-lo)*0.06||1; hi+=pad; lo-=pad;
+    if(!(vmax>0)) vmax=1;
 
-    function X(i){ return padL + plotW*(i+0.5)/bars.length; }
+    function X(k){ return padL + slot*(k-start+0.5); }
     function Y(p){ return padT + priceH*(hi-p)/((hi-lo)||1); }
 
     g.font="500 9px "+css("--mono");
@@ -2714,9 +3219,29 @@
       g.fillText(Math.round(p).toLocaleString("ko-KR"), W-padR+5, y);
     }
 
+    function edgeTag(label,color,pos,side){
+      g.font="700 8.5px "+css("--mono");
+      var mt=g.measureText?g.measureText(label):null;
+      var tw=(mt&&mt.width)||String(label).length*5.2;
+      if(pos==="top" && side!=="right") side="right";
+      if(pos==="bot" && side==="right") side="left";
+      var lx=(side==="right")?(W-padR-3-tw):(padL+3);
+      var ly=(pos==="top")?(padT+(s.idx!=null?27:7)):(padT+priceH-3);
+      g.save();
+      g.globalAlpha=.9; g.fillStyle=css("--card")||"#fff";
+      g.fillRect(lx-2, ly-6, tw+6, 12);
+      g.globalAlpha=1; g.fillStyle=color; g.textAlign="left";
+      g.fillText(label+(pos==="top"?" ↑":" ↓"), lx, ly);
+      g.restore();
+    }
+
     function line(p,color,dash,label,side){
       if(!p) return;
       var y=Y(p);
+      if(y<padT-0.5 || y>padT+priceH+0.5){
+        if(label) edgeTag(label,color,(y<padT?"top":"bot"),side);
+        return;
+      }
       g.save(); g.setLineDash(dash||[4,3]); g.strokeStyle=color; g.globalAlpha=.95;
       g.lineWidth=1; g.beginPath(); g.moveTo(padL,y); g.lineTo(W-padR,y); g.stroke(); g.restore();
       if(!label) return;
@@ -2733,65 +3258,78 @@
       g.fillText(label, lx, ly);
       g.restore();
     }
-    if(sc.buy_hi&&sc.buy_lo){
-      var y1=Y(sc.buy_hi), y2=Y(sc.buy_lo);
-      g.save(); g.globalAlpha=.09; g.fillStyle=cBuy;
-      g.fillRect(padL,y1,plotW,Math.max(1,y2-y1)); g.restore();
+
+    if(s.linesOn!==false && sc.buy_hi && sc.buy_lo){
+      var by1=Math.max(Y(sc.buy_hi),padT), by2=Math.min(Y(sc.buy_lo),padT+priceH);
+      if(by2>by1){
+        g.save(); g.globalAlpha=.09; g.fillStyle=cBuy;
+        g.fillRect(padL,by1,plotW,Math.max(1,by2-by1)); g.restore();
+      }
     }
 
-    var bw=Math.max(1.2, plotW/bars.length*0.62);
-    bars.forEach(function(b,i){
+    var bw=Math.max(1.2, Math.min(26, slot*0.62));
+    for(i=start;i<end;i++){
+      b=bars[i]; if(!b) continue;
       var x=X(i), up=b[4]>=b[1];
       g.strokeStyle=up?cUp:cDn; g.fillStyle=up?cUp:cDn; g.lineWidth=1;
       var yh=Y(b[2]), yl=Y(b[3]), yo=Y(b[1]), yc=Y(b[4]);
       g.beginPath(); g.moveTo(x,yh); g.lineTo(x,yl); g.stroke();
       var top=Math.min(yo,yc), hgt=Math.max(1,Math.abs(yc-yo));
       g.fillRect(x-bw/2, top, bw, hgt);
-    });
+    }
 
     var vy0=H-padB-volH;
-    bars.forEach(function(b,i){
-      var h=(b[5]/(vmax||1))*volH, x=X(i);
+    for(i=start;i<end;i++){
+      b=bars[i]; if(!b) continue;
+      var vh=(b[5]/vmax)*volH, vx=X(i);
       g.globalAlpha=.35; g.fillStyle=b[4]>=b[1]?cUp:cDn;
-      g.fillRect(x-bw/2, vy0+volH-h, bw, h); g.globalAlpha=1;
-    });
+      g.fillRect(vx-bw/2, vy0+volH-vh, bw, Math.max(0.6,vh)); g.globalAlpha=1;
+    }
 
-    (s.mas||[]).forEach(function(pair){
-      var arr=ma[pair[0]]; if(!arr) return;
-      var col=String(pair[1]).indexOf("var(")===0?css(String(pair[1]).slice(4,-1)):pair[1];
-      g.strokeStyle=col; g.lineWidth=1.15; g.beginPath();
-      var started=false;
-      for(var i=0;i<arr.length&&i<bars.length;i++){
-        var v=arr[i]; if(v==null){started=false;continue;}
-        var x=X(i), y=Y(v);
-        if(!started){ g.moveTo(x,y); started=true; } else g.lineTo(x,y);
-      }
-      g.stroke();
-    });
+    if(s.masOn!==false){
+      (s.mas||[]).forEach(function(pair){
+        var arr=ma[pair[0]]; if(!arr) return;
+        var col=String(pair[1]).indexOf("var(")===0?css(String(pair[1]).slice(4,-1)):pair[1];
+        g.strokeStyle=col; g.lineWidth=1.15; g.beginPath();
+        var started=false;
+        for(var j=start;j<end;j++){
+          var v=arr[j]; if(v==null){ started=false; continue; }
+          var px=X(j), py=Y(v);
+          if(!started){ g.moveTo(px,py); started=true; } else g.lineTo(px,py);
+        }
+        g.stroke();
+      });
+    }
 
     g.fillStyle=cDim; g.font="500 8.5px "+css("--mono"); g.textAlign="center";
-    [0, Math.floor(bars.length/2), bars.length-1].forEach(function(i){
-      if(bars[i]) g.fillText((bars[i][0]||"").slice(2), X(i), H-6);
-    });
+    var ticks=vis<=14?3:(W<430?4:6), den=(ticks>1?ticks-1:1);
+    for(k=0;k<ticks;k++){
+      var ti=Math.round(start + (vis-1)*k/den);
+      if(bars[ti]) g.fillText((bars[ti][0]||"").slice(2), clampN(X(ti),28,W-padR-28), H-6);
+    }
 
-    /* 매매 라인은 캔들 위에 그려 라벨이 가리지 않게 한다 */
-    line(sc.target1,cUp,[5,3],"목표 "+won(sc.target1),"left");
-    line(sc.buy_hi,cBuy,[3,3],"매수 "+won(sc.buy_hi),"right");
-    line(sc.buy_lo,cBuy,[3,3],"","right");
-    line(sc.stop,cDn,[5,3],"손절 "+won(sc.stop),"left");
+    if(s.linesOn!==false){
+      line(sc.target1,cUp,[5,3],"목표 "+won(sc.target1),"left");
+      line(sc.buy_hi,cBuy,[3,3],"매수 "+won(sc.buy_hi),"right");
+      line(sc.buy_lo,cBuy,[3,3],"","right");
+      line(sc.stop,cDn,[5,3],"손절 "+won(sc.stop),"left");
+    }
 
-    var oh=$("ohlc");
+    var oh=null;
+    try{ oh=$(s.ohId||"ohlc"); }catch(e){}
     var idx=s.idx;
-    if(idx!=null && bars[idx]){
-      var b=bars[idx], x=X(idx), y=Y(b[4]);
+    if(idx!=null && idx>=start && idx<end && bars[idx]){
+      var cb=bars[idx], cx2=X(idx), cy2=Y(cb[4]);
       g.save(); g.setLineDash([2,2]); g.strokeStyle=cMut; g.globalAlpha=.65;
-      g.beginPath(); g.moveTo(x,padT); g.lineTo(x,H-padB); g.stroke(); g.restore();
-      g.beginPath(); g.arc(x,y,2.2,0,6.28); g.fillStyle=idx===bars.length-1?cInk:cMut; g.fill();
-      if(oh) oh.textContent=b[0]+"  시 "+won(b[1])+" 고 "+won(b[2])+" 저 "+won(b[3])+
-        " 종 "+won(b[4])+" 량 "+n(b[5]);
-    } else if(oh) {
+      g.beginPath(); g.moveTo(cx2,padT); g.lineTo(cx2,H-padB); g.stroke(); g.restore();
+      g.beginPath(); g.arc(cx2,cy2,2.2,0,6.28); g.fillStyle=(idx===total-1)?cInk:cMut; g.fill();
+      if(oh) oh.textContent=cb[0]+"  시 "+won(cb[1])+" 고 "+won(cb[2])+" 저 "+won(cb[3])+
+        " 종 "+won(cb[4])+" 량 "+n(cb[5]);
+    } else if(oh){
       oh.textContent="차트를 짚으면 그 봉의 시세가 표시됩니다";
     }
+
+    updateRange();
   }
 
   /* ---------------- boot ---------------- */
