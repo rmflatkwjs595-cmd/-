@@ -1420,7 +1420,7 @@
     var it=(state.load&&state.load.intraday)||{};
     var slots=it.slots||[];
     $("sec-title").textContent="장중 시나리오";
-    $("sec-desc").textContent=(it.session||"다음 거래일")+" 09:00~15:30";
+    $("sec-desc").textContent=(it.session||"다음 거래일")+" 08:00~20:00 (NXT 포함)";
     $("sec-c").textContent=slots.length+"구간";
     if(!slots.length){
       $("list").innerHTML='<div class="empty-box">시나리오 데이터가 없습니다.</div>';
