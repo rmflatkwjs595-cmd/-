@@ -1983,6 +1983,234 @@ def rise_forecast(a):
     }
 
 
+# --------------------------------------------------- 정량·재무 분석 (펀더멘털)
+def _money_kr(v):
+    """원 → '23.5조' / '1,234억' (리포트·칩용 압축 표기)."""
+    if v is None:
+        return "-"
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return "-"
+    sign = "-" if f < 0 else ""
+    f = abs(f)
+    if f >= 1e12:
+        return "%s%.1f조" % (sign, f / 1e12)
+    if f >= 1e8:
+        return "%s%s억" % (sign, format(int(round(f / 1e8)), ","))
+    return sign + format(int(round(f)), ",")
+
+
+def _sgn_pct(v, dec=0):
+    """+36% / -2.1% / -."""
+    if v is None:
+        return "-"
+    return ("%+." + str(dec) + "f%%") % v
+
+
+def _year_opm(y):
+    """연간 행의 OPM(없으면 영업이익/매출로 계산)."""
+    if not y:
+        return None
+    opm = y.get("op_margin")
+    if opm is not None:
+        return to_float(opm)
+    rev, op = y.get("revenue"), y.get("op_income")
+    if rev and op is not None:
+        return op / rev * 100.0
+    return None
+
+
+def opm_trend_of(values):
+    """영업이익률 추이 → '개선' / '유지' / '둔화'."""
+    vals = [float(v) for v in values if v is not None]
+    if len(vals) >= 3:
+        if vals[-1] > vals[-2] > vals[-3]:
+            return "개선"
+        if vals[-1] < vals[-2] < vals[-3]:
+            return "둔화"
+    if len(vals) >= 2:
+        d = vals[-1] - vals[-2]
+        if d >= 0.5:
+            return "개선"
+        if d <= -0.5:
+            return "둔화"
+    return "유지"
+
+
+def _is_fin_industry(name):
+    """은행·보험·증권 등 금융업은 부채비율이 구조적으로 높아 별도 기준을 쓴다."""
+    return any(k in (name or "") for k in
+               ("은행", "보험", "증권", "금융", "카드", "자산운용", "캐피탈", "저축은행"))
+
+
+def quant_block(fundamentals, metrics, market=None, price=None, industry=None):
+    """네이버 금융 연간·분기 재무로 기업 정량 요약(quant)을 만든다.
+
+    매출 성장(YoY·QoQ) · 영업이익률과 추이 · 부채비율·유보율·당좌비율(건전성) ·
+    PER/PBR/선행 PER(밸류)을 한 블록에 담고, 리포트·칩에 쓸 1줄 요약과 리스크를
+    함께 만든다. 값이 없으면 그 항목만 빠지고 예외로 리포트를 막지 않는다.
+    """
+    f = fundamentals or {}
+    m = metrics or {}
+    years = [y for y in (f.get("years") or []) if not y.get("forecast")]
+    if not years:
+        return None
+    cur = years[-1] or {}
+    prev = years[-2] if len(years) >= 2 else {}
+    rev, prev_rev = cur.get("revenue"), prev.get("revenue")
+    rev_yoy = pct(rev, prev_rev) if (rev and prev_rev and prev_rev > 0) else None
+    op = cur.get("op_income")
+    opm = _year_opm(cur)
+    opm_prev = _year_opm(prev)
+    opm_trend = opm_trend_of([_year_opm(y) for y in years[-3:]])
+
+    # 최근 분기(네이버 finance/summary) — 직전분기 대비 성장과 분기 OPM
+    qs = [q for q in (f.get("quarters") or [])
+          if not q.get("forecast") and q.get("revenue") is not None]
+    rev_qoq = pct(qs[-1]["revenue"], qs[-2]["revenue"]) if (
+        len(qs) >= 2 and qs[-2].get("revenue")) else None
+    rev_qyoy = (pct(qs[-1]["revenue"], qs[-5]["revenue"])
+                if (len(qs) >= 5 and qs[-5].get("revenue")) else None)
+    opm_q = None
+    if qs and qs[-1].get("op_income") is not None and qs[-1].get("revenue"):
+        opm_q = qs[-1]["op_income"] / qs[-1]["revenue"] * 100.0
+
+    fin_ind = _is_fin_industry(industry)
+    debt = to_float(cur.get("debt_ratio"))
+    retain = to_float(cur.get("retained_ratio"))
+    current_ratio = to_float(cur.get("current_ratio"))
+    roe = to_float(cur.get("roe")) if cur.get("roe") is not None else to_float(m.get("roe"))
+
+    warns, cauts, goods = [], [], []
+    if op is not None and op <= 0:
+        warns.append("영업적자")
+    if debt is not None and not fin_ind:
+        if debt >= 200:
+            warns.append("부채 %d%%" % int(round(debt)))
+        elif debt >= 100:
+            cauts.append("부채 %d%%" % int(round(debt)))
+        else:
+            goods.append("부채 %d%%" % int(round(debt)))
+    if retain is not None:
+        if retain < 100:
+            cauts.append("유보율 %d%%" % int(round(retain)))
+        elif retain >= 300:
+            goods.append("유보율 %s%%" % format(int(round(retain)), ","))
+    if current_ratio is not None and current_ratio < 100:
+        cauts.append("당좌비율 %d%%" % int(round(current_ratio)))
+    health = "주의" if warns else ("보통" if cauts else ("양호" if goods else None))
+    health_note = " · ".join((warns + cauts + goods)[:2])
+    debt_grade = None
+    if debt is not None and not fin_ind:
+        debt_grade = "주의" if debt >= 200 else ("보통" if debt >= 100 else "양호")
+
+    risks = []
+    if op is not None and op <= 0:
+        risks.append("영업적자 지속")
+    if rev_yoy is not None and rev_yoy <= -3:
+        risks.append("매출 %s 역성장" % _sgn_pct(rev_yoy))
+    if (opm is not None and opm_prev is not None and opm_trend == "둔화"
+            and opm - opm_prev <= -0.5):
+        risks.append("OPM %.0f%%p 둔화" % abs(opm - opm_prev))
+    if debt is not None and debt >= 200 and not fin_ind:
+        risks.append("부채 부담")
+    if retain is not None and retain < 50:
+        risks.append("유보율 부족")
+    risk_1l = " · ".join(risks[:2]) or None
+
+    per = to_float(m.get("per"))
+    pbr = to_float(m.get("pbr"))
+    fwd = to_float(m.get("cns_per"))
+    if fwd is None:
+        fwd = to_float((f.get("forecast") or {}).get("per"))
+
+    vbits = []
+    if per and per > 0:
+        vbits.append("PER %.1f배" % per)
+    if fwd and fwd > 0 and (not per or abs(fwd - per) > 0.3):
+        vbits.append("선행 %.1f배" % fwd)
+    if pbr and pbr > 0:
+        vbits.append("PBR %.1f배" % pbr)
+    rel = ""
+    if per and fwd and per > 0 and fwd > 0:
+        if fwd <= per * 0.9:
+            rel = "이익 성장 반영"
+        elif fwd >= per * 1.1:
+            rel = "이익 감소 우려"
+        else:
+            rel = "밸류 유지"
+    elif roe is not None and pbr and pbr > 0:
+        if roe >= 15:
+            rel = "ROE %d%% 성장 프리미엄" % int(round(roe))
+        elif roe < 8 and pbr >= 2:
+            rel = "ROE %d%% 대비 밸류 부담" % int(round(roe))
+        else:
+            rel = "ROE %d%% 수준" % int(round(roe))
+    val_note = " · ".join(vbits) + ((" — " + rel) if rel else "")
+
+    bits = []
+    if rev_yoy is not None:
+        bits.append("매출 %s" % _sgn_pct(rev_yoy))
+    elif rev_qoq is not None:
+        bits.append("매출 QoQ %s" % _sgn_pct(rev_qoq))
+    if op is not None and op <= 0:
+        bits.append("영업적자")
+    elif opm is not None:
+        bits.append("OPM %.1f%%(%s)" % (opm, opm_trend))
+    if debt is not None:
+        bits.append(("부채 %d%%" % int(round(debt))) if fin_ind
+                    else ("부채 %d%%(%s)" % (int(round(debt)), debt_grade or "-")))
+    summary_1l = " · ".join(bits)
+
+    chips = []
+    if rev_yoy is not None:
+        chips.append({"l": "매출", "v": _sgn_pct(rev_yoy), "s": "YoY",
+                      "t": "u" if rev_yoy >= 0 else "d"})
+    elif rev_qoq is not None:
+        chips.append({"l": "매출", "v": _sgn_pct(rev_qoq), "s": "QoQ",
+                      "t": "u" if rev_qoq >= 0 else "d"})
+    if op is not None and op <= 0:
+        chips.append({"l": "영업이익", "v": "적자", "s": "흑자전환 필요", "t": "d"})
+    elif opm is not None:
+        chips.append({"l": "OPM", "v": "%.1f%%" % opm, "s": opm_trend,
+                      "t": "u" if opm_trend == "개선" else (
+                          "d" if opm_trend == "둔화" else "n")})
+    if debt is not None:
+        chips.append({"l": "부채", "v": "%d%%" % int(round(debt)),
+                      "s": "" if fin_ind else (debt_grade or ""),
+                      "t": "n" if fin_ind else ("d" if debt >= 200 else "n")})
+    elif retain is not None:
+        chips.append({"l": "유보율", "v": "%s%%" % format(int(round(retain)), ","),
+                      "s": "자본 여력", "t": "n"})
+    if per and per > 0:
+        chips.append({"l": "PER", "v": "%.1f배" % per,
+                      "s": ("선행 %.1f배" % fwd) if (fwd and fwd > 0) else "", "t": "n"})
+
+    return {
+        "src": "네이버 금융 연간·분기",
+        "fy": cur.get("title") or "",
+        "rev": rev, "rev_text": _money_kr(rev * 1e8) if rev is not None else "-",
+        "rev_yoy": round(rev_yoy, 1) if rev_yoy is not None else None,
+        "rev_qoq": round(rev_qoq, 1) if rev_qoq is not None else None,
+        "rev_qyoy": round(rev_qyoy, 1) if rev_qyoy is not None else None,
+        "op": op, "op_text": _money_kr(op * 1e8) if op is not None else "-",
+        "opm": round(opm, 1) if opm is not None else None,
+        "opm_prev": round(opm_prev, 1) if opm_prev is not None else None,
+        "opm_trend": opm_trend,
+        "opm_q": round(opm_q, 1) if opm_q is not None else None,
+        "debt_ratio": round(debt, 1) if debt is not None else None,
+        "retained_ratio": round(retain, 1) if retain is not None else None,
+        "current_ratio": round(current_ratio, 1) if current_ratio is not None else None,
+        "roe": round(roe, 1) if roe is not None else None,
+        "per": per, "pbr": pbr, "fwd_per": fwd,
+        "health": health, "health_note": health_note,
+        "val_note": val_note,
+        "summary_1l": summary_1l, "risk_1l": risk_1l,
+        "chips": chips[:4],
+    }
+
+
 # ------------------------------------------------------------------- 종합 조립
 def analyze_stock(stock, bars, metrics, fundamentals, flows, news, disclosures,
                   research, consensus, index_bars=None, regime=None,
@@ -2067,6 +2295,10 @@ def analyze_stock(stock, bars, metrics, fundamentals, flows, news, disclosures,
               "roe": metrics.get("roe"), "op_margin": metrics.get("op_margin"),
               "debt_ratio": metrics.get("debt_ratio"),
               "cns_per": metrics.get("cns_per"), "cns_eps": metrics.get("cns_eps")})
+
+    # 기업 정량·재무 요약(매출 성장·OPM 추이·건전성·밸류) — 리포트·칩·노트가 함께 쓴다
+    quant = quant_block(fundamentals or {}, m, market=stock.get("market"), price=close,
+                        industry=stock.get("industry_name") or "")
 
     # 정배열/이평 시세 데이터
     ma_out = {str(w): (round(ma[w], 1) if ma[w] else None) for w in MA_WINDOWS}
@@ -2193,6 +2425,7 @@ def analyze_stock(stock, bars, metrics, fundamentals, flows, news, disclosures,
         "rise": (rise or None),
         "mlp": mlp_out,
         "risk": {"guide": guide, "levels": levels},
+        "quant": quant,
         "comment": comment,
     }
 
@@ -2698,38 +2931,93 @@ def compute_targets_and_note(a):
     else:
         rating = "비중축소(매도 우위)"
 
-    # 1문단: 투자의견 + 현재 주가 위치 핵심 1줄
-    if buy_lo and buy_hi and buy_lo <= close <= buy_hi:
-        pos_view = "%s은 적정 매수 밴드(%s~%s) 내 진입 구간입니다." % (fm(close), fm(buy_lo), fm(buy_hi))
-    elif buy_hi and close > buy_hi:
-        pos_view = "%s은 매수 밴드(%s~%s) 상단 위라 눌림 시 분할 접근이 유효합니다." % (fm(close), fm(buy_lo), fm(buy_hi))
-    elif buy_lo and close < buy_lo:
-        pos_view = "%s은 매수 밴드 하단 이탈 상태로 반등 확인 후 진입을 권고합니다." % fm(close)
+    # ---------------------------------------- 정량 팩트 · 투자의견 일관성
+    q = a.get("quant") or {}
+    qsum = str(q.get("summary_1l") or "").strip()
+    qrisk = str(q.get("risk_1l") or "").strip()
+    q_health = q.get("health") or ""
+    q_trend = q.get("opm_trend") or ""
+    # 매출 성장 + OPM 비둔화 + 건전성 '주의' 아님 → 중장기 근거가 실적으로 받쳐진다
+    q_long = bool(q) and (numv(q.get("rev_yoy"), -99) >= 8 and q_trend != "둔화"
+                          and q_health != "주의")
+    reduce = score < 45
+    hold = 45 <= score < 58
+
+    band_txt = ("매수 밴드(%s~%s)" % (fm(buy_lo), fm(buy_hi)) if (buy_lo and buy_hi) else "")
+    above_gap = ((close / buy_hi - 1) * 100.0) if (buy_hi and close > buy_hi) else None
+    below_band = bool(buy_lo and close < buy_lo)
+
+    # 1문단: 투자의견 + 현재 위치 — 의견과 어긋나는 매수 권고 문장은 쓰지 않는다
+    if reduce:
+        why = "실적·재무 부담" if q_health == "주의" else "차트·수급 약세"
+        if band_txt and above_gap is not None:
+            p1 = "[투자의견: %s] %s은 매수 밴드 상단 %+.1f%% 위 — %s%s 비중 축소·관망." % (
+                rating, fm(close), above_gap, why, pt(why, ("으로", "로")))
+        else:
+            p1 = "[투자의견: %s] %s은 %s로 신규 진입보다 비중 축소·관망을 권고합니다." % (
+                rating, fm(close), why)
+    elif hold:
+        if band_txt and above_gap is not None:
+            p1 = "[투자의견: %s] %s은 매수 밴드 상단 %+.1f%% 위 — 방향·실적 확인 전까지 박스권 대응." % (
+                rating, fm(close), above_gap)
+        else:
+            p1 = "[투자의견: %s] %s은 방향·실적 확인 전까지 신규 진입 보류, 박스권 대응이 적절합니다." % (
+                rating, fm(close))
+    elif score >= 68:
+        if band_txt and below_band:
+            p1 = "[투자의견: %s] %s은 매수 밴드 하단 아래 — 반등 확인 후 분할 매수할 구간입니다." % (
+                rating, fm(close))
+        elif band_txt and above_gap is not None:
+            p1 = "[투자의견: %s] %s은 매수 밴드 상단 %+.1f%% 위 — 눌림 분할 매수가 유효합니다." % (
+                rating, fm(close), above_gap)
+        elif band_txt:
+            p1 = "[투자의견: %s] %s은 %s 안 — 분할 매수 구간입니다." % (rating, fm(close), band_txt)
+        else:
+            p1 = "[투자의견: %s] %s — 분할 매수로 접근할 구간입니다." % (rating, fm(close))
     else:
-        pos_view = "%s 기준 수급 균형을 점검하는 구간입니다." % fm(close)
+        if band_txt and above_gap is not None:
+            p1 = "[투자의견: %s] %s은 매수 밴드 상단 %+.1f%% 위 — 추격보다 눌림 분할 매수가 유리합니다." % (
+                rating, fm(close), above_gap)
+        elif band_txt:
+            p1 = "[투자의견: %s] %s은 %s 안 — 단기 트레이딩 대응 구간입니다." % (
+                rating, fm(close), band_txt)
+        else:
+            p1 = "[투자의견: %s] %s — 단기 트레이딩 관점의 분할 접근이 유효합니다." % (
+                rating, fm(close))
 
-    p1 = "[투자의견: %s] %s" % (rating, pos_view)
-    if rw and "관망" not in rw and "조정" not in rw:
-        p1 += " '%s' 흐름이 유력합니다." % rw
-
-    # 2문단: 핵심 포인트 + 리스크 요약 (1~2줄)
+    # 2문단: 핵심 포인트 + 리스크 (1~2줄) — 정량 팩트를 앞세운다
     points = []
     if flow_s >= 65:
         points.append("외국인·기관 수급" if not us else "기관·시장 매수세")
     elif flow_s >= 55:
         points.append("양호한 수급" if not us else "매수세 유입")
     if pos_bits:
-        points.append(" · ".join(pos_bits[:2]))
+        points.append(pos_bits[0][:24] + ("…" if len(pos_bits[0]) > 24 else ""))
     elif news_s >= 60:
         points.append("우호적 뉴스·공시")
     elif su_best_v >= 65:
         points.append("%s 차트 자리" % su_best_k)
 
-    if rsi_v >= 70:
+    if reduce:
+        if flow_s <= 42:
+            risk_str = "수급 이탈이 이어져 반등은 축소 기회로 보는 편이 안전합니다."
+        elif rsi_v >= 70:
+            risk_str = "과열 차익 매물을 감안해 반등은 축소 기회로 봅니다."
+        else:
+            risk_str = "차트 흐름이 약해 반등은 축소 기회로 보는 편이 안전합니다."
+    elif hold:
+        if rsi_v >= 70:
+            risk_str = "단기 과열 차익 매물과 방향 확인이 함께 필요합니다."
+        elif neg_bits or news_s <= 40:
+            risk_str = "뉴스 경계 이슈로 방향 확인 전까지는 관망이 낫습니다."
+        else:
+            risk_str = "방향이 확인될 때까지 박스권 대응이 적절합니다."
+    elif qrisk:
+        risk_str = "다만 %s 부담과 단기 변동성은 유의하세요." % qrisk
+    elif rsi_v >= 70:
         risk_str = "단기 과열에 따른 차익 매물에는 유의하세요."
     elif neg_bits or news_s <= 40:
-        why_neg = ("(%s)" % neg_bits[0]) if neg_bits else ""
-        risk_str = "뉴스 경계 이슈%s로 인한 단기 변동성에는 유의하세요." % why_neg
+        risk_str = "뉴스 경계 이슈로 인한 단기 변동성에는 유의하세요."
     elif flow_s <= 42:
         risk_str = "메이저 수급 부재로 반등까지 시간이 걸릴 수 있습니다."
     elif apct >= 5.0:
@@ -2737,28 +3025,42 @@ def compute_targets_and_note(a):
     else:
         risk_str = "특이 악재는 없으나 거래량 동반 여부를 확인하세요."
 
-    core_pt = (", ".join(points) + "가 뒷받침되나, ") if points else "뚜렷한 촉매 대기 구간이며, "
-    p2 = "[핵심 포인트 · 리스크] %s%s" % (core_pt, risk_str)
+    # 정량 요약이 있으면 촉매는 짧을 때만 덧붙인다(문단 2줄 유지)
+    pts = ""
+    if points:
+        cand = points[0][:24]
+        if not qsum:
+            cand = " · ".join(points[:2])
+        if len(qsum) + len(cand) <= 34:
+            pts = cand
+    head = " · ".join(x for x in (qsum, pts) if x) or "뚜렷한 촉매를 기다리는 구간"
+    p2 = "[핵심 포인트 · 리스크] %s. %s" % (head, risk_str)
 
-    # 3문단: 단기 vs 중장기 보유 판단 + 목표가·손절 요약 (1~2줄)
+    # 3문단: 단기 vs 중장기 판단 + 목표가·손절 (1~2줄) — 의견과 같은 방향으로
     short_ok = (flow_s >= 60 or su_best_v >= 65 or (rw and ("1일" in rw or "1~3일" in rw)))
-    long_ok = (news_s >= 60 or ct > close * 1.08 or mtf_s >= 70 or mavg >= 60 or
-               any("증설" in x or "성장" in x or "다변화" in x or "확장" in x or "리포트" in x for x in pos_bits))
+    long_ok = (news_s >= 60 or ct > close * 1.08 or mtf_s >= 70 or mavg >= 60 or q_long or
+               any("증설" in x or "성장" in x or "다변화" in x or "확장" in x or "리포트" in x
+                   for x in pos_bits))
 
-    if short_ok and long_ok:
-        hv = "단기 수급 트레이딩과 중장기(실적·컨센서스 여력) 보유가 모두 유효합니다."
-    elif short_ok:
-        hv = "중장기보다 수급·타점 기반 단기 스윙이 적합한 종목입니다."
-    elif long_ok:
-        hv = "단기 등락보다 실적·성장성 기반 중장기 분할 보유에 무게를 둡니다."
+    if reduce:
+        p3 = ("[단기·중장기 전략] 반등 시 비중 축소 — 스윙 %s(%+.1f%%)·중장기 %s(%+.1f%%)·손절 %s." % (
+            fm(short_val), short_pct, fm(mid_val), mid_pct, fm(stop)))
+    elif hold:
+        p3 = ("[단기·중장기 전략] 박스권 대응 — 상단 %s(%+.1f%%) 익절·%s 이탈 시 손절, "
+              "중장기 %s(%+.1f%%)%s 실적 확인 후." % (
+                  fm(short_val), short_pct, fm(stop), fm(mid_val), mid_pct,
+                  pt(fm(mid_val), ("은", "는"))))
     else:
-        hv = "확실한 시그널 전까지는 관망 대응을 권고합니다."
-
-    p3 = "[단기·중장기 전략] %s 스윙 %s(%+.1f%%) · 중장기 %s(%+.1f%%) · 손절 %s 기준입니다." % (
-        hv, fm(short_val), short_pct, fm(mid_val), mid_pct, fm(stop))
-    if day:
-        p3 += " (단타 %s / 손절 %s)" % (fm(day["price"]), fm(day["stop"]))
-
+        if short_ok and long_ok:
+            hv = "단기 스윙·중장기 보유 병행"
+        elif long_ok:
+            hv = "단기 등락보다 중장기 분할 보유 중심"
+        else:
+            hv = "단기 스윙 중심"
+        p3 = "[단기·중장기 전략] %s — 스윙 %s(%+.1f%%)·중장기 %s(%+.1f%%)·손절 %s." % (
+            hv, fm(short_val), short_pct, fm(mid_val), mid_pct, fm(stop))
+        if day and score >= 58:
+            p3 += " (단타 %s)" % fm(day["price"])
     paras = [p1, p2, p3]
     text = " ".join(paras)
     return {

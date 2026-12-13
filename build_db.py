@@ -73,6 +73,7 @@ INDEX_API = BASE + "/api/index/{code}/basic"
 STOCK_BASIC = BASE + "/api/stock/{code}/basic"
 INTEGRATION = BASE + "/api/stock/{code}/integration"
 FINANCE = BASE + "/api/stock/{code}/finance/annual"
+FIN_SUMMARY = BASE + "/api/stock/{code}/finance/summary"
 TREND = BASE + "/api/stock/{code}/trend?pageSize=20"
 NEWS = BASE + "/api/news/stock/{code}?pageSize=15&page=1"
 DISCLOSURE = BASE + "/api/stock/{code}/disclosure"
@@ -656,7 +657,7 @@ def parse_metrics(d, consensus, flows, close):
     return m
 
 
-def parse_finance(d):
+def parse_finance(d, qfin=None):
     info = (d or {}).get("financeInfo") or {}
     titles = info.get("trTitleList") or []
     rows = {r.get("title"): (r.get("columns") or {}) for r in (info.get("rowList") or [])}
@@ -673,15 +674,51 @@ def parse_finance(d):
             "forecast": t.get("isConsensus") == "Y",
             "revenue": cell("매출액", key), "op_income": cell("영업이익", key),
             "net_income": cell("당기순이익", key),
+            "controlling_ni": cell("지배주주순이익", key),
             "op_margin": cell("영업이익률", key), "net_margin": cell("순이익률", key),
             "roe": cell("ROE", key), "debt_ratio": cell("부채비율", key),
+            "current_ratio": cell("당좌비율", key), "retained_ratio": cell("유보율", key),
             "eps": cell("EPS", key), "per": cell("PER", key), "pbr": cell("PBR", key),
             "bps": cell("BPS", key),
         })
     actual = [y for y in all_years if not y["forecast"]]
     years = actual if len(actual) >= 2 else all_years
     return {"years": years, "all_years": all_years,
+            "quarters": parse_quarters(qfin),
             "forecast": next((y for y in all_years if y["forecast"]), None)}
+
+
+def parse_quarters(qfin):
+    """finance/summary의 분기 손익 → [{key,title,forecast,revenue,op_income}].
+
+    네이버는 최근 4개 분기만 주고 마지막 분기는 컨센서스인 경우가 있다.
+    실적(비컨센서스) 분기만으로 직전분기 대비(QoQ) 성장을 계산한다.
+    """
+    q = ((qfin or {}).get("chartIncomeStatement") or {}).get("quarter") or {}
+    cols = q.get("columns") or []
+    if len(cols) < 2:
+        return []
+    titles = q.get("trTitleList") or []
+    labels = (cols[0] or [])[1:]
+    series = {}
+    for row in cols[1:]:
+        if row:
+            series[str(row[0])] = (row[1:] or [])
+    out = []
+    for i, lab in enumerate(labels):
+        meta = titles[i] if i < len(titles) else {}
+
+        def val(name):
+            arr = series.get(name) or []
+            return analyst.to_float(arr[i]) if i < len(arr) else None
+
+        rev, op = val("매출액"), val("영업이익")
+        if rev is None and op is None:
+            continue
+        out.append({"key": meta.get("key"), "title": lab,
+                    "forecast": meta.get("isConsensus") == "Y",
+                    "revenue": rev, "op_income": op})
+    return out
 
 
 def collect_stock(sess, item, log=print, min_bars=60):
@@ -702,6 +739,8 @@ def collect_stock(sess, item, log=print, min_bars=60):
         monthly = analyst.aggregate_monthly(weekly or bars)
     integ = get_json(sess, INTEGRATION.format(code=code)) or {}
     fin = get_json(sess, FINANCE.format(code=code)) or {}
+    # 분기 손익(최근 4개 분기) — 재무 조회는 가볍게: 1회·3초 타임아웃, 실패해도 넘어간다
+    qfin = get_json(sess, FIN_SUMMARY.format(code=code), tries=1, timeout=3) or {}
     trend = get_json(sess, TREND.format(code=code)) or []
     news_raw = get_json(sess, NEWS.format(code=code)) or []
     disc = get_json(sess, DISCLOSURE.format(code=code)) or []
@@ -754,7 +793,7 @@ def collect_stock(sess, item, log=print, min_bars=60):
                       "title": it.get("title") or "", "author": it.get("author") or ""})
     discs.sort(key=lambda x: x["dt"], reverse=True)
 
-    fundamentals = parse_finance(fin)
+    fundamentals = parse_finance(fin, qfin)
     metrics = parse_metrics(integ, consensus, flows, close)
     latest = next((y for y in reversed(fundamentals["years"])
                    if y.get("roe") is not None), None) or {}
@@ -1288,17 +1327,57 @@ def _rebuild_sectors(conn):
     print("섹터·시나리오 재생성: %s" % intra["summary"])
 
 
+def refresh_finance(conn, log=print, workers=6):
+    """저장된 종목의 연간·분기 재무만 다시 받아 fundamentals를 갱신한다.
+
+    전체 재수집 없이 정량 분석(매출 성장·OPM·유보율·분기 실적)을 채울 때 쓴다.
+    종목당 연간 1회·분기 1회(3초 타임아웃) — 실패한 종목은 기존 값을 유지한다.
+    """
+    codes = [r[0] for r in conn.execute("SELECT code FROM stocks").fetchall()]
+    cur = conn.cursor()
+    done = [0]
+
+    def work(code):
+        s = session()
+        try:
+            fin = get_json(s, FINANCE.format(code=code), tries=2, timeout=6) or {}
+            qfin = get_json(s, FIN_SUMMARY.format(code=code), tries=1, timeout=3) or {}
+            if not ((fin.get("financeInfo") or {}).get("rowList")):
+                return code, None
+            return code, parse_finance(fin, qfin)
+        except Exception:                                   # noqa: BLE001
+            return code, None
+        finally:
+            s.close()
+
+    t0 = time.time()
+    with ThreadPoolExecutor(max_workers=max(1, int(workers))) as ex:
+        for code, fund in ex.map(work, codes):
+            if fund:
+                cur.execute("INSERT OR REPLACE INTO fundamentals(code,json) VALUES(?,?)",
+                            (code, json.dumps(fund, ensure_ascii=False)))
+                done[0] += 1
+    conn.commit()
+    log("    재무 갱신: %d/%d종목 (%.1fs)" % (done[0], len(codes), time.time() - t0))
+    return done[0]
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--codes", default="")
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--rebuild-only", action="store_true")
+    ap.add_argument("--refresh-finance", action="store_true",
+                    help="저장된 종목의 연간·분기 재무만 다시 받아 fundamentals 갱신")
     ap.add_argument("--reseed-sim", action="store_true",
                     help="과거 시뮬 추천(source='sim')을 지금 로직으로 다시 계산해 교체")
     args = ap.parse_args()
 
     conn = db()
+    if args.refresh_finance:
+        print("[재무 갱신] 연간·분기 재무 다시 받기(매출·영업이익·OPM·유보율·당좌비율)")
+        refresh_finance(conn, workers=args.workers)
     if args.rebuild_only:
         try:
             excl = [r[0] for r in conn.execute(

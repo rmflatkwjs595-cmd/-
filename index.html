@@ -845,6 +845,20 @@
   }
   .pb.note p{margin:0 0 8px; font-size:12.5px; line-height:1.68; color:var(--ink)}
   .pb.note p:last-child{margin-bottom:0}
+  /* --- 📊 정량 재무 요약: 매출·OPM·현금흐름/부채·밸류 칩 --- */
+  .qsum{display:flex; flex-wrap:wrap; align-items:center; gap:5px; margin:0 0 10px}
+  .qsum .qk{flex:0 0 auto; font-size:10px; font-weight:800; color:var(--accent2);
+            letter-spacing:.02em}
+  .qchip{display:inline-flex; align-items:baseline; gap:3px; padding:3px 7px;
+         border-radius:7px; background:var(--card); border:1px solid var(--line);
+         font-size:10.5px; font-weight:800; color:var(--ink); white-space:nowrap;
+         font-variant-numeric:tabular-nums}
+  .qchip b{font-size:9.5px; font-weight:700; color:var(--dim)}
+  .qchip i{font-style:normal; font-size:9.5px; font-weight:700; color:var(--dim)}
+  .qchip.u{color:var(--up)} .qchip.d{color:var(--down)}
+  .qchip.u i,.qchip.d i{color:inherit; opacity:.75}
+  .qsum .qfy{margin-left:auto; font-size:9.5px; color:var(--dim); white-space:nowrap}
+  @media (max-width:360px){ .qsum .qfy{display:none} }
 
   textarea.memo{width:100%; min-height:84px; resize:vertical; border:1px solid var(--line);
         border-radius:var(--r3); background:var(--card); color:var(--ink);
@@ -2580,6 +2594,14 @@
       esc(rs.rise_window)+'</b>'+(rs.rise_reason?'<span>'+esc(rs.rise_reason)+'</span>':'')+'</div>';
     if(dt||s||m) out+='<div class="ntgs'+(dt&&s&&m?" three":"")+'">'+
       tgtBadgeHTML(dt)+tgtBadgeHTML(s)+tgtBadgeHTML(m)+'</div>';
+    if(a.quant&&(a.quant.chips||[]).length){
+      out+='<div class="qsum"><span class="qk">📊 정량 재무</span>'+
+        a.quant.chips.map(function(c){
+          return '<span class="qchip '+esc(c.t||"n")+'"><b>'+esc(c.l)+'</b>'+esc(c.v)+
+            (c.s?'<i>'+esc(c.s)+'</i>':'')+'</span>';
+        }).join("")+
+        (a.quant.fy?'<span class="qfy">'+esc(a.quant.fy)+' 실적</span>':'')+'</div>';
+    }
     var ps=(a.note_paras&&a.note_paras.length)?a.note_paras:(a.comment?[a.comment]:[]);
     out+=ps.map(function(t){ return '<p>'+esc(t)+'</p>'; }).join("");
     out+='</div>';
