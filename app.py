@@ -10,11 +10,16 @@ GET /api/search?q=       전 종목(all_stocks: 이름·코드·초성) + 네이
 데이터는 analyst.db(SQLite)에 있고, 없으면 네이버 증권 API를 즉석 호출한다.
 """
 
+import datetime
 import json
 import math
 import os
 import re
+import shutil
 import sqlite3
+import subprocess
+import sys
+import threading
 
 from flask import Flask, jsonify, request, send_from_directory
 
@@ -665,9 +670,373 @@ def buy_ready(conn, items, n=BUY_READY_N):
     return out
 
 
+# ---------------------------------------------------- 서버 자체 백그라운드 자동 갱신
+# 피클 스케줄이 없어도 서버가 스스로 DB를 최신 시세로 다시 만든다.
+#
+#  · /api/load는 절대 기다리지 않는다 — 조건이 맞으면 데몬 스레드만 띄우고 지금 DB로
+#    곧바로 응답한다. 갱신이 끝나면 다음 /api/load부터 새 DB를 읽는다.
+#  · build_db.py는 DATA_DIR/.auto_refresh/build/ 로 복사한 DB 사본에만 쓰고, 성공했을
+#    때만 os.replace()로 통째 교체한다. 그래서 라이브 조회(/api/stock/...)가
+#    'database is locked'로 부딪히지 않는다.
+#  · 중복·과다 실행은 threading.Lock + 파일 잠금(flock) + 상태 파일로 막는다.
+#    (미니앱 백엔드는 요청마다 새 프로세스라 메모리 상태가 사라지므로 상태 파일이 필요하다)
+AUTO_REFRESH = os.environ.get("AUTO_REFRESH", "1").strip().lower() not in ("0", "off", "false", "no")
+# 시장별 갱신 시간대(요일: 월=0, 분 단위) — 이 시간에는 '장중 갱신'
+AUTO_REFRESH_MARKET = "KR"
+AUTO_REFRESH_WINDOWS = (((0, 1, 2, 3, 4), 8 * 60, 20 * 60 + 30),)
+REFRESH_STALE_MIN = 60       # 마지막 성공 스캔 뒤 이만큼 지나야 다시 갱신
+REFRESH_RETRY_MIN = 15       # 마지막 시도 뒤 이만큼 지나야 다시 시도
+REFRESH_QUIET_H = 6          # 새 기준일이 없던 성공 뒤 쉬는 시간(주말 폭주 방지)
+REFRESH_MAX_DAY = 10         # 하루 자동 갱신 상한
+REFRESH_TIMEOUT = int(os.environ.get("AUTO_REFRESH_TIMEOUT") or 3600)
+REFRESH_LIMIT = int(os.environ.get("AUTO_REFRESH_LIMIT") or 0)   # 검증용(0=전체 수집)
+KST = datetime.timezone(datetime.timedelta(hours=9))
+_REFRESH_LOCK = threading.Lock()
+_REFRESH_RUNNING = {"on": False}
+
+
+def _refresh_stamp_text(dt):
+    return dt.astimezone(KST).isoformat(timespec="seconds") if dt else None
+
+
+def _refresh_stamp(value):
+    """meta·상태 파일의 시각 값 → KST datetime(모르면 None)."""
+    text = str(value or "").strip()
+    if not text:
+        return None
+    if re.fullmatch(r"\d{9,11}", text):                   # epoch 초
+        try:
+            return datetime.datetime.fromtimestamp(int(text), KST)
+        except (OverflowError, OSError, ValueError):
+            return None
+    dt = None
+    try:
+        dt = datetime.datetime.fromisoformat(text)
+    except ValueError:
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+            try:
+                dt = datetime.datetime.strptime(text[:19], fmt)
+                break
+            except ValueError:
+                continue
+    if dt is None:
+        return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=KST)
+
+
+def _refresh_dir():
+    return os.path.join(DATA_DIR, ".auto_refresh")
+
+
+def _refresh_state():
+    try:
+        with open(os.path.join(_refresh_dir(), "state.json"), encoding="utf-8") as fp:
+            data = json.load(fp)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_refresh_state(state):
+    """상태 파일 저장 — 실패해도 조용히 넘어간다(/api/load를 막지 않는다)."""
+    try:
+        os.makedirs(_refresh_dir(), exist_ok=True)
+        path = os.path.join(_refresh_dir(), "state.json")
+        tmp = "%s.%d.tmp" % (path, os.getpid())
+        with open(tmp, "w", encoding="utf-8") as fp:
+            json.dump(state, fp, ensure_ascii=False)
+        os.replace(tmp, path)
+        return True
+    except OSError:
+        return False
+
+
+def _last_scan_time(conn):
+    """마지막 성공 스캔 시각 — meta의 scanned_ts → scanned_at/scan_date → built_at 순."""
+    for key in ("scanned_ts", "scanned_at", "scan_date", "built_at"):
+        try:
+            row = conn.execute("SELECT v FROM meta WHERE k=?", (key,)).fetchone()
+        except sqlite3.Error:
+            return None
+        if not row:
+            continue
+        dt = _refresh_stamp(row[0])
+        if dt:
+            return dt
+    return None
+
+
+def _scan_trade_date(conn):
+    try:
+        row = conn.execute("SELECT v FROM meta WHERE k='trade_date'").fetchone()
+    except sqlite3.Error:
+        return None
+    return str(row[0]) if row and row[0] else None
+
+
+def _prev_weekday(day):
+    """직전 평일(월~금) — 오늘이 무슨 요일이든 '이미 마감된 마지막 거래일'."""
+    day -= datetime.timedelta(days=1)
+    while day.weekday() >= 5:
+        day -= datetime.timedelta(days=1)
+    return day
+
+
+def _in_refresh_window(now):
+    minute = now.hour * 60 + now.minute
+    return any(now.weekday() in days and start <= minute < end
+               for days, start, end in AUTO_REFRESH_WINDOWS)
+
+
+def _pid_alive(pid):
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except (OSError, ValueError, TypeError, OverflowError):
+        return False
+
+
+def _auto_refresh_due(conn, now, state):
+    """지금 갱신해도 되는가 — 가벼운 확인만 한다(네트워크·빌드 없음)."""
+    last_try = _refresh_stamp(state.get("last_try"))
+    if state.get("running") and state.get("child_pid") and _pid_alive(state["child_pid"]):
+        return "running"
+    if state.get("running") and last_try and \
+            now - last_try < datetime.timedelta(minutes=REFRESH_TIMEOUT // 60 + 10):
+        return "running"
+    last_scan = _last_scan_time(conn)
+    if last_scan and now - last_scan < datetime.timedelta(minutes=REFRESH_STALE_MIN):
+        return "fresh"
+    if last_try and now - last_try < datetime.timedelta(minutes=REFRESH_RETRY_MIN):
+        return "retry_wait"
+    quiet = _refresh_stamp(state.get("quiet_until"))
+    if quiet and now < quiet:
+        return "quiet"
+    if state.get("day") == now.date().isoformat() and \
+            int(state.get("count") or 0) >= REFRESH_MAX_DAY:
+        return "daily_cap"
+    if _in_refresh_window(now):
+        return "window"
+    trade = _scan_trade_date(conn)
+    try:
+        trade_day = datetime.date.fromisoformat(str(trade)[:10])
+    except (TypeError, ValueError):
+        return "stale" if not trade else "idle"
+    return "stale" if trade_day < _prev_weekday(now.date()) else "idle"
+
+
+def _maybe_trigger_auto_refresh():
+    """`/api/load`에서 부른다 — 조건이 맞을 때만 백그라운드 스레드를 띄우고 즉시 돌아온다."""
+    if not AUTO_REFRESH or not os.path.exists(DB_PATH):
+        return None
+    try:
+        if _REFRESH_RUNNING["on"]:
+            return None
+        now = datetime.datetime.now(KST)
+        conn = sqlite3.connect(DB_PATH, timeout=3)
+        try:
+            reason = _auto_refresh_due(conn, now, _refresh_state())
+        finally:
+            conn.close()
+        if reason not in ("window", "stale"):
+            return None
+        with _REFRESH_LOCK:                     # 같은 순간의 여러 요청도 시도 기록은 한 번만
+            if _REFRESH_RUNNING["on"]:
+                return None
+            state = _refresh_state()
+            last_try = _refresh_stamp(state.get("last_try"))
+            if last_try and now - last_try < datetime.timedelta(minutes=REFRESH_RETRY_MIN):
+                return None
+            today = now.date().isoformat()
+            state["count"] = (int(state.get("count") or 0) + 1) if state.get("day") == today else 1
+            state["day"] = today
+            state["last_try"] = _refresh_stamp_text(now)
+            state["reason"] = reason
+            state["running"] = True
+            state.pop("child_pid", None)
+            if not _save_refresh_state(state):
+                return None      # 시도 기록을 남길 수 없는 환경(읽기 전용 DATA_DIR)이면 돌리지 않는다
+            _REFRESH_RUNNING["on"] = True
+        threading.Thread(target=_auto_refresh_worker, args=(reason, now), daemon=True).start()
+        return reason
+    except Exception:                                    # noqa: BLE001
+        return None
+
+
+def _db_trade_date(path):
+    try:
+        conn = sqlite3.connect(path, timeout=10)
+        try:
+            row = conn.execute("SELECT v FROM meta WHERE k='trade_date'").fetchone()
+            return str(row[0]) if row and row[0] else None
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return None
+
+
+def _built_db_ok(path):
+    """새로 만든 DB가 쓸 만한지 — 무손상이고 분석 종목이 충분한가."""
+    try:
+        conn = sqlite3.connect(path, timeout=10)
+        try:
+            check = conn.execute("PRAGMA quick_check").fetchone()
+            if not check or str(check[0]).lower() != "ok":
+                return False
+            n_new = conn.execute("SELECT COUNT(*) FROM analysis").fetchone()[0]
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return False
+    try:
+        conn = sqlite3.connect(DB_PATH, timeout=10)
+        try:
+            n_old = conn.execute("SELECT COUNT(*) FROM analysis").fetchone()[0]
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        n_old = 0
+    return n_new >= 20 and n_new >= int(n_old * 0.6)
+
+
+def _take_refresh_lock():
+    """프로세스 사이의 갱신 잠금 — 잡으면 파일 객체, 이미 잡혀 있으면 None."""
+    try:
+        os.makedirs(_refresh_dir(), exist_ok=True)
+        fp = open(os.path.join(_refresh_dir(), "build.lock"), "a+")
+    except OSError:
+        return None
+    try:
+        import fcntl
+        fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except ImportError:
+        pass                                         # fcntl이 없는 환경은 스레드 잠금만으로
+    except OSError:
+        fp.close()
+        return None
+    return fp
+
+
+def _auto_refresh_worker(reason, started):
+    """임시 폴더에서 build_db.py를 돌리고, 성공했을 때만 DB를 통째로 바꾼다."""
+    build_dir = os.path.join(_refresh_dir(), "build")
+    trade_old = _db_trade_date(DB_PATH)
+    ok, error, trade_new = False, None, None
+    # 다른 프로세스가 이미 갱신 중이면 임시 폴더도 상태 파일도 건드리지 않는다
+    lock_fp = _take_refresh_lock()
+    if lock_fp is None:
+        return
+    try:
+        # 1) 지금 DB를 임시 폴더로 복사(추천 이력·MLP 가중치·패턴 풀을 그대로 이어 간다)
+        shutil.rmtree(build_dir, ignore_errors=True)
+        os.makedirs(build_dir, exist_ok=True)
+        build_path = os.path.join(build_dir, "analyst.db")
+        src = sqlite3.connect(DB_PATH, timeout=30)
+        try:
+            dst = sqlite3.connect(build_path)
+            try:
+                src.backup(dst)
+            finally:
+                dst.close()
+        finally:
+            src.close()
+        # 2) build_db.py를 subprocess로 실행 — 작업 폴더(DATA_DIR)는 임시 폴더
+        cmd = [sys.executable, os.path.join(HERE, "build_db.py")]
+        if REFRESH_LIMIT:
+            cmd += ["--limit", str(REFRESH_LIMIT)]
+        env = dict(os.environ, DATA_DIR=build_dir, PYTHONUNBUFFERED="1")
+        log_path = os.path.join(_refresh_dir(), "build.log")
+        with open(log_path, "w", encoding="utf-8") as log:
+            log.write("[auto refresh %s] reason=%s market=%s\n"
+                      % (_refresh_stamp_text(started), reason, AUTO_REFRESH_MARKET))
+            log.flush()
+            proc = subprocess.Popen(cmd, cwd=HERE, env=env, stdout=log,
+                                    stderr=subprocess.STDOUT)
+            state = _refresh_state()
+            state["child_pid"] = proc.pid
+            _save_refresh_state(state)
+            try:
+                code = proc.wait(timeout=REFRESH_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+                raise RuntimeError("build_db.py가 %d초 안에 끝나지 않아 중단" % REFRESH_TIMEOUT)
+        if code != 0:
+            raise RuntimeError("build_db.py 종료 코드 %s" % code)
+        # 3) 사본 검증 → 4) WAL 잔여 정리 → 5) 원자 교체
+        if not _built_db_ok(build_path):
+            raise RuntimeError("새로 만든 DB 검증 실패(분석 종목 부족·손상)")
+        trade_new = _db_trade_date(build_path)
+        if os.path.exists(build_path + "-wal"):
+            try:
+                conn = sqlite3.connect(build_path)
+                try:
+                    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                finally:
+                    conn.close()
+            except sqlite3.Error:
+                pass
+        for suffix in ("-wal", "-shm"):
+            try:
+                os.remove(build_path + suffix)
+            except OSError:
+                pass
+        os.replace(build_path, DB_PATH)
+        ok = True
+        # 6) 새 DB에 마지막 성공 스캔 시각을 남긴다(다음 판단의 기준)
+        finish = datetime.datetime.now(KST)
+        try:
+            conn = sqlite3.connect(DB_PATH, timeout=30)
+            try:
+                conn.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('scanned_ts',?)",
+                             (str(int(finish.timestamp())),))
+                conn.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('scanned_at',?)",
+                             (_refresh_stamp_text(finish),))
+                conn.commit()
+            finally:
+                conn.close()
+            trade_new = _db_trade_date(DB_PATH) or trade_new
+        except sqlite3.Error:
+            pass
+    except Exception as exc:                             # noqa: BLE001
+        error = "%s: %s" % (type(exc).__name__, exc)
+    finally:
+        try:
+            shutil.rmtree(build_dir, ignore_errors=True)
+        except OSError:
+            pass
+        finish = datetime.datetime.now(KST)
+        state = _refresh_state()
+        state["running"] = False
+        state.pop("child_pid", None)
+        state["last_end"] = _refresh_stamp_text(finish)
+        state["last_reason"] = reason
+        if ok:
+            state["last_ok"] = _refresh_stamp_text(finish)
+            state["last_error"] = None
+            state["ok_count"] = int(state.get("ok_count") or 0) + 1
+            if trade_old and trade_new and str(trade_new) <= str(trade_old) \
+                    and not _in_refresh_window(finish):
+                state["quiet_until"] = _refresh_stamp_text(
+                    finish + datetime.timedelta(hours=REFRESH_QUIET_H))
+        else:
+            state["last_error"] = error or "중단"
+            state["quiet_until"] = _refresh_stamp_text(
+                finish + datetime.timedelta(minutes=REFRESH_RETRY_MIN * 2))
+        _save_refresh_state(state)
+        with _REFRESH_LOCK:
+            _REFRESH_RUNNING["on"] = False
+        if lock_fp is not None:
+            try:
+                lock_fp.close()
+            except OSError:
+                pass
+
+
 # --------------------------------------------------------------------- load
 @app.get("/api/load")
 def load():
+    _maybe_trigger_auto_refresh()          # 조건이 맞을 때만 스레드로 — 응답은 기다리지 않는다
     conn = db()
     if conn is None:
         return jsonify(error="db_missing",
@@ -1118,14 +1487,35 @@ def import_recs():
 
 @app.get("/api/health")
 def health():
+    """서버 상태 + 백그라운드 자동 갱신 상태(검증용)."""
     conn = db()
-    n = 0
+    n, scan, trade = 0, None, None
     if conn is not None:
         try:
             n = conn.execute("SELECT COUNT(*) FROM analysis").fetchone()[0]
+            scan = _last_scan_time(conn)
+            trade = _scan_trade_date(conn)
+        except sqlite3.Error:
+            pass
         finally:
             conn.close()
-    return jsonify(ok=True, stocks=n)
+    state = _refresh_state()
+    today = datetime.datetime.now(KST).date().isoformat()
+    return jsonify(
+        ok=True, stocks=n, market=AUTO_REFRESH_MARKET,
+        trade_date=trade,
+        scan_time=_refresh_stamp_text(scan),
+        auto_refresh=AUTO_REFRESH,
+        auto_refreshing=bool(_REFRESH_RUNNING["on"] or state.get("running")),
+        last_refresh_try=state.get("last_try"),
+        last_refresh_ok=state.get("last_ok"),
+        last_refresh_end=state.get("last_end"),
+        last_refresh_reason=state.get("last_reason") or state.get("reason"),
+        last_refresh_error=state.get("last_error"),
+        refresh_count_today=int(state.get("count") or 0) if state.get("day") == today else 0,
+        refresh_count_ok=state.get("ok_count"),
+        refresh_quiet_until=state.get("quiet_until"),
+    )
 
 
 if __name__ == "__main__":
