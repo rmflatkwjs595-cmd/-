@@ -1541,6 +1541,24 @@ def stock(code):
         try:
             a = db_report(conn, code)
             if a:
+                # 저장된 리포트가 예전 로직으로 만들어 quant가 없으면 지금 재무로 즉석 계산
+                if not a.get("quant"):
+                    _q = None
+                    try:
+                        frow = conn.execute("SELECT json FROM fundamentals WHERE code=?",
+                                            (code,)).fetchone()
+                        mrow = conn.execute("SELECT json FROM metrics WHERE code=?",
+                                            (code,)).fetchone()
+                        if frow and frow["json"]:
+                            _q = analyst.quant_block(
+                                json.loads(frow["json"]),
+                                json.loads(mrow["json"]) if mrow and mrow["json"] else {},
+                                market=a.get("market"), price=a.get("price"),
+                                industry=a.get("industry") or "")
+                    except Exception:                       # noqa: BLE001
+                        _q = None
+                    if _q:
+                        a["quant"] = _q
                 day = db_chart(conn, code)
                 week = db_candles(conn, code, "W", TF_LIMIT["week"])
                 month = db_candles(conn, code, "M", TF_LIMIT["month"])
