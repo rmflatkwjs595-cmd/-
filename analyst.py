@@ -2954,8 +2954,8 @@ def compute_targets_and_note(a):
             p1 = "[투자의견: %s] %s은 매수 밴드 상단 %+.1f%% 위 — %s%s 비중 축소·관망." % (
                 rating, fm(close), above_gap, why, pt(why, ("으로", "로")))
         else:
-            p1 = "[투자의견: %s] %s은 %s로 신규 진입보다 비중 축소·관망을 권고합니다." % (
-                rating, fm(close), why)
+            p1 = "[투자의견: %s] %s은 %s%s 신규 진입보다 비중 축소·관망을 권고합니다." % (
+                rating, fm(close), why, pt(why, ("으로", "로")))
     elif hold:
         if band_txt and above_gap is not None:
             p1 = "[투자의견: %s] %s은 매수 밴드 상단 %+.1f%% 위 — 방향·실적 확인 전까지 박스권 대응." % (
