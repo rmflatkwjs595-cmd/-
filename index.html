@@ -2417,7 +2417,12 @@
             '<div class="cmp-d">D+5 '+(cnn.prob_d5==null?"-":n(cnn.prob_d5)+"%")+
               (cnn.auc!=null?' <i>AUC '+fix(cnn.auc,3)+'</i>':'')+'</div>'+
             '<div class="cmp-st">'+(cOn?("비중 "+cw+"% 반영"):(cnn.score==null?"생략 · 참고값 없음":"안전장치 대기 · 0%"))+'</div></div>'+
-          '</div>'+(cnn.hint?'<div class="tiny" style="margin-top:5px">'+esc(cnn.hint)+'</div>':'')+'</div>';
+          '</div>'+
+          (cnn.hint||mi.n?'<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-top:6px">'+
+            '<span class="tiny">'+(cnn.hint?esc(cnn.hint):'')+'</span>'+
+            (mi.n?'<span style="display:inline-flex;align-items:center;font-size:11px;font-weight:700;padding:3px 9px;border-radius:999px;background:var(--bg2);border:1px solid var(--line);color:var(--ink2);margin-left:auto">학습 표본 '+n(mi.n)+'건</span>':'')+
+            '</div>':'')+
+          '</div>';
       }
       var hs=[[1,"prob_d1","ret_d1"],[3,"prob_d3","ret_d3"],
               [5,"prob_d5","ret_d5"],[10,"prob_d10","ret_d10"]];
@@ -2436,7 +2441,9 @@
       out+='</div>';
       return out;
     }
-    if(mi.n) out+='<div style="padding:0 20px 6px"><span style="display:inline-flex;align-items:center;gap:4px;font-size:11px;font-weight:700;padding:4px 10px;border-radius:999px;background:var(--bg2);border:1px solid var(--line);color:var(--ink2)">학습 표본 '+n(mi.n)+'건</span></div>';
+    if(!(cnn&&(cnn.score!=null||cnn.hint))&&!(mo.score!=null)&&mi.n){
+      out+='<div style="padding:0 20px 6px"><span style="display:inline-flex;align-items:center;gap:4px;font-size:11px;font-weight:700;padding:4px 10px;border-radius:999px;background:var(--bg2);border:1px solid var(--line);color:var(--ink2)">학습 표본 '+n(mi.n)+'건</span></div>';
+    }
     var top=mi.top||[];
     if(top.length){
       var mx=1; top.map(function(f){ mx=Math.max(mx,num(f.pct)); });
