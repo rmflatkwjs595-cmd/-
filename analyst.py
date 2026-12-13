@@ -2716,9 +2716,14 @@ def _themes(text, limit=2):
 
 
 def _clean_title(s, lim=30):
+    """리포트·기사 제목을 자를 때는 단어 경계에서 끊어 읽기 좋게 만든다."""
     s = " ".join(str(s or "").split())
     if len(s) > lim:
-        s = s[:lim - 1].rstrip() + "…"
+        cut = s[:lim - 1].rstrip()
+        sp = cut.rfind(" ")
+        if sp >= int(lim * 0.55):
+            cut = cut[:sp].rstrip(" ,·ㆍ-")
+        s = cut + "…"
     return s
 
 
