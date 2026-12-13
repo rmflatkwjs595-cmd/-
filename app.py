@@ -216,6 +216,61 @@ def _upgrade_model_from_seed(conn):
     return True
 
 
+_SECTORS_OK = False
+
+
+def _ensure_sectors(conn):
+    """업종(46~79개) → 실전 연관 섹터(16개) 일회성 변환.
+
+    이미 새 섹터 체계로 만들어진 DB(meta.sectors_ver)면 아무 것도 하지 않는다.
+    미니앱 안의 오래된 DB처럼 마이그레이션 전 데이터가 남아 있어도, 첫 요청에서
+    종목·카드·섹터 요약을 새 체계로 맞춘다(종목 160개 · 1~2초).
+    """
+    global _SECTORS_OK
+    if _SECTORS_OK:
+        return
+    try:
+        row = conn.execute("SELECT v FROM meta WHERE k='sectors_ver'").fetchone()
+        if row and str(row["v"] if hasattr(row, "keys") else row[0]) == sectors.SECTOR_VER:
+            _SECTORS_OK = True
+            return
+        rows = conn.execute("SELECT code,name,industry_no,industry_name FROM stocks").fetchall()
+        for r in rows:
+            code, nm = r["code"], r["name"] or ""
+            sec_no, sec_nm = sectors.resolve(r["industry_no"], code,
+                                             r["industry_name"] or "", nm)
+            if sec_no != (r["industry_no"] or "") or sec_nm != (r["industry_name"] or ""):
+                conn.execute("UPDATE stocks SET industry_no=?, industry_name=? WHERE code=?",
+                             (sec_no, sec_nm, code))
+        conn.execute("DELETE FROM sector_members")
+        conn.executemany(
+            "INSERT OR REPLACE INTO sector_members(sector_no,sector_name,code) VALUES(?,?,?)",
+            [(r["industry_no"], r["industry_name"], r["code"]) for r in
+             conn.execute("SELECT code,industry_no,industry_name FROM stocks "
+                          "WHERE industry_no IS NOT NULL AND industry_no<>''")])
+        for r in conn.execute("SELECT code,json FROM analysis").fetchall():
+            try:
+                a = json.loads(r["json"])
+            except (TypeError, ValueError):
+                continue
+            s = conn.execute("SELECT industry_no,industry_name FROM stocks WHERE code=?",
+                             (r["code"],)).fetchone()
+            if s is None:
+                continue
+            if a.get("industry_no") == s["industry_no"] and a.get("industry") == s["industry_name"]:
+                continue
+            a["industry_no"], a["industry"] = s["industry_no"], s["industry_name"]
+            conn.execute("UPDATE analysis SET json=? WHERE code=?",
+                         (json.dumps(a, ensure_ascii=False), r["code"]))
+        conn.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('sectors_ver',?)",
+                     (sectors.SECTOR_VER,))
+        conn.commit()
+        build_db._rebuild_sectors(conn)      # 섹터 점수·장중 시나리오 다시 계산
+        _SECTORS_OK = True
+    except sqlite3.Error:
+        _SECTORS_OK = True              # DB 구조가 다르면 건너뛰고 기존 화면을 유지한다
+
+
 def _ensure_seeded(conn):
     try:
         has_tbl = conn.execute(
@@ -318,6 +373,7 @@ def db():
     conn = sqlite3.connect(DB_PATH, timeout=10)
     conn.row_factory = sqlite3.Row
     _ensure_seeded(conn)
+    _ensure_sectors(conn)
     return conn
 
 
