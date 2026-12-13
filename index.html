@@ -821,6 +821,8 @@
   .pb .who{font-size:10px; letter-spacing:.08em; color:var(--accent); font-weight:800;
            margin-bottom:4px}
   .pb.note .who{margin-bottom:8px}
+  /* 상승 시점 박스도 당일 단타·목표가 카드와 같은 좌우 폭으로(카드 패딩 안에서 flush) */
+  .pb.note .rise-note, .pb.note .rise-b{margin-left:0; margin-right:0}
   .ntgs{display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:7px; margin:0 0 11px}
   .ntg{min-width:0; background:var(--card); border:1px solid var(--line);
        border-radius:10px; padding:8px 10px 9px}
