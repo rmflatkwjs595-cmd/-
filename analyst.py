@@ -2056,6 +2056,164 @@ def _target_money(v, us):
     return format(int(round(f)), ",") + "원"
 
 
+def compute_day_target(a):
+    """⚡ 당일 단타(당일 장중) 목표가와 타이트한 당일 손절가.
+
+    ATR(변동성)·VWAP·단기 피봇 저항·거래량 모멘텀·수급을 함께 보고 현재가 대비
+    +2.0~+4.5% 목표와 -1.5~-2.5% 손절을 계산한다. 저장된 리포트(dict a)만 쓴다.
+    반환: {"label","horizon","price","pct","stop","stop_pct","rr","basis",
+          "basis_items","basis_brief","tag","from_now"} 또는 {}
+    """
+    a = a or {}
+    try:
+        close = float(a.get("price") or 0)
+    except (TypeError, ValueError):
+        close = 0.0
+    if close <= 0:
+        return {}
+    us = is_us_market(a.get("market"))
+    sig = a.get("signals") or {}
+    chart = a.get("chart") or {}
+    flow = a.get("flow") or {}
+    scores = a.get("scores") or {}
+    setup = (a.get("setups") or {}).get("scores") or {}
+
+    def numv(v, d=0.0):
+        try:
+            f = float(v)
+            return f if f == f else d
+        except (TypeError, ValueError):
+            return d
+
+    def fm(v):
+        return _target_money(v, us)
+
+    def mp(v, mode="nearest"):
+        if v is None:
+            return None
+        return tick_round(float(v), mode) if us else int(tick_round(float(v), mode))
+
+    atrp = max(0.6, numv((sig.get("atr") or {}).get("pct"), 2.0))
+    flow_s = numv(scores.get("flow"), numv(flow.get("score"), 50.0))
+    brk = numv(setup.get("breakout"))
+    prr = numv(setup.get("pre_rally"))
+    momentum = max(brk, prr)
+    vwap = sig.get("vwap") or {}
+    vwap_above = bool(vwap.get("above"))
+    vol_ratio = numv(chart.get("vol_ratio"), 1.0) or 1.0
+
+    # ---- 목표 %: ATR로 기본 폭을 잡고 거래량·타점·수급 모멘텀으로 가감
+    tgt_pct = 1.55 + 0.42 * atrp
+    if vol_ratio >= 1.4:
+        tgt_pct += 0.40
+    elif vol_ratio >= 1.15:
+        tgt_pct += 0.20
+    elif vol_ratio <= 0.75:
+        tgt_pct -= 0.30
+    if momentum >= 68:
+        tgt_pct += 0.35
+    elif momentum >= 50:
+        tgt_pct += 0.18
+    if flow_s >= 70:
+        tgt_pct += 0.25
+    elif flow_s <= 45:
+        tgt_pct -= 0.20
+    tgt_pct += 0.15 if vwap_above else -0.10
+
+    # 단기 피봇 저항이 당일 목표 범위 안이면 그 직전에서 익절한다
+    pivot = None
+    for r in chart.get("resistances") or []:
+        p = numv(r.get("price"))
+        if close * 1.015 < p <= close * 1.06:
+            pivot = p if pivot is None else min(pivot, p)
+    pivot_used = False
+    if pivot:
+        cap_pct = (pivot / close - 1) * 100.0 - 0.15
+        if cap_pct >= 2.0:
+            tgt_pct = min(tgt_pct, cap_pct)
+            pivot_used = True
+    tgt_pct = max(2.0, min(4.5, tgt_pct))
+
+    # ---- 손절 %: ATR의 절반 남짓 + 완충, 단기 지지선이 가까우면 그 아래로
+    stop_pct = -(0.55 * atrp + 0.60)
+    sup = None
+    for s in chart.get("supports") or []:
+        p = numv(s.get("price"))
+        if close * 0.972 <= p < close * 0.986:
+            sup = p if sup is None else max(sup, p)
+    if sup:
+        stop_pct = (sup / close - 1) * 100.0 - 0.25
+    stop_pct = max(-2.5, min(-1.5, stop_pct))
+
+    def _in(v, lo, hi):
+        p = (v / close - 1) * 100.0
+        return lo - 1e-9 <= p <= hi + 1e-9
+
+    day_val = mp(close * (1 + tgt_pct / 100.0))
+    stop_val = mp(close * (1 + stop_pct / 100.0))
+    # 호가 단위 반올림 뒤에도 약속한 범위(+2.0~4.5% · -1.5~-2.5%)를 지킨다
+    if not _in(day_val, 2.0, 4.5):
+        day_val = (mp(close * 1.02, "up") if day_val / close < 1.02
+                   else mp(close * 1.045, "down"))
+        if not _in(day_val, 2.0, 4.5):      # 호가 폭이 넓어 경계에도 못 들어가는 종목
+            day_val = round(close * 1.03, 2) if us else int(round(close * 1.03))
+    if not _in(stop_val, -2.5, -1.5):
+        stop_val = (mp(close * 0.985, "down") if stop_val / close > 0.985
+                    else mp(close * 0.975, "up"))
+        if not _in(stop_val, -2.5, -1.5):
+            stop_val = round(close * 0.98, 2) if us else int(round(close * 0.98))
+    day_pct = round((day_val / close - 1) * 100.0, 1)
+    stop_p = round((stop_val / close - 1) * 100.0, 1)
+    rr = round(day_pct / abs(stop_p), 2) if stop_p else None
+
+    items = ["ATR %.1f%% 변동성" % atrp]
+    if pivot_used:
+        items.append("피봇 저항 %s 직전 익절" % fm(pivot))
+    elif pivot:
+        items.append("피봇 저항 %s 돌파 전제" % fm(pivot))
+    if vol_ratio >= 1.15:
+        items.append("거래량 20일 평균 %.1f배" % vol_ratio)
+    elif vol_ratio <= 0.75:
+        items.append("거래량 20일 평균 %.1f배로 고갈" % vol_ratio)
+    if momentum >= 50:
+        items.append("%s %d점" % ("돌파" if brk >= prr else "상승 직전", int(round(momentum))))
+    if flow_s >= 55:
+        items.append("수급 %d점" % int(round(flow_s)))
+    items.append("VWAP " + ("위" if vwap_above else "아래"))
+
+    kws = ["ATR 변동성"]
+    if pivot_used:
+        kws.append("피봇 저항")
+    if vol_ratio >= 1.15:
+        kws.append("거래량 모멘텀")
+    if momentum >= 50:
+        kws.append("타점")
+    if flow_s >= 55:
+        kws.append("수급")
+    brief = "·".join(kws) + " 종합"
+
+    tags = []
+    if momentum >= 55:
+        tags.append("돌파" if brk >= prr else "상승직전")
+    if flow_s >= 60:
+        tags.append("수급")
+    if vol_ratio >= 1.3:
+        tags.append("거래량")
+    if atrp >= 3.5:
+        tags.append("고변동")
+    tag = "+".join(tags[:2]) or ("변동성 %.1f%%" % atrp)
+
+    return {
+        "label": "⚡ 당일 단타", "horizon": "당일",
+        "price": day_val, "pct": day_pct,
+        "stop": stop_val, "stop_pct": stop_p,
+        "rr": rr,
+        "basis": " · ".join(items[:3]), "basis_items": items,
+        "basis_brief": brief, "tag": tag,
+        "from_now": day_pct,
+    }
+
+
 def compute_targets_and_note(a):
     """차트·수급·대가기법·뉴스·과거 유사패턴을 종합해 단기·중장기 목표가와 ANALYST NOTE를 만든다.
 
@@ -2260,6 +2418,9 @@ def compute_targets_and_note(a):
         kw_mid.append("유사패턴")
     brief_mid = "·".join(kw_mid) + " 종합"
 
+    # ---------------------------------------------- ⚡ 당일 단타 목표가 (당일)
+    day = compute_day_target(a)
+
     # ---------------------------------------------- ANALYST NOTE 문단
     b = masters.get("buffett") or {}
     l = masters.get("lynch") or {}
@@ -2288,6 +2449,10 @@ def compute_targets_and_note(a):
         fm(short_val), short_pct, pt(fm(short_val) + ")", ("으로", "로")), " · ".join(basis_short[:3]))
     p2 += " 중장기(3~6개월) 목표가는 %s(현재가 %+.1f%%)입니다 — %s." % (
         fm(mid_val), mid_pct, " · ".join(basis_mid[:3]))
+    if day:
+        p2 += (" 당일 단타(장중)는 %s(현재가 %+.1f%%) 목표에 손절 %s(%+.1f%%)로 짧게 가져가고, "
+               "목표·손절에 닿으면 장 마감을 기다리지 않고 정리합니다."
+               % (fm(day["price"]), day["pct"], fm(day["stop"]), day["stop_pct"]))
     if cons_txt:
         p2 += " " + cons_txt
         if not cons_txt.endswith("."):
@@ -2321,6 +2486,7 @@ def compute_targets_and_note(a):
             "consensus": (ct if ct else None),
             "consensus_pct": (round((ct / close - 1) * 100.0, 1) if ct else None),
         },
+        "day_target": day,
     }
 
 

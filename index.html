@@ -263,19 +263,13 @@
   .c-foot .mtf.nn b{font-weight:800}
   .c-foot .mtf.nn.up{color:var(--up); background:var(--up-bg)}
   .c-foot .mtf.nn.down{color:var(--down); background:var(--sunk)}
-  /* card comment line: soft box with a thin accent rule and dimmed separators */
-  .c-sum{margin-top:10px; padding:9px 12px 9px 11px; border-radius:10px;
-         background:var(--note-bg); border:1px solid var(--note-line);
-         display:flex; align-items:stretch; gap:9px;
-         font-size:12.5px; font-weight:500; color:var(--ink2); line-height:1.5}
-  .c-sum .cs-bar{flex:0 0 auto; width:3px; border-radius:2px;
-                 background:var(--accent); opacity:.5}
-  .c-sum .cs-t{flex:1 1 auto; min-width:0; display:-webkit-box;
-               -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden;
-               word-break:keep-all; overflow-wrap:anywhere}
-  .c-sum .cs-d{color:var(--dim); font-weight:700; opacity:.9}
-  .c-sum.memo{margin-top:6px; padding:8px 11px 8px 10px; background:var(--accent-bg);
-              border-color:transparent; color:var(--accent2); font-size:12px;
+  /* 코멘트 항목은 배지와 같은 알약 태그로 이어 붙인다 */
+  .c-foot .mtf.cm{color:var(--ink2); background:var(--sunk); font-weight:600;
+                  letter-spacing:-.01em; word-break:keep-all; overflow-wrap:anywhere}
+  /* 관심종목 '내 메모'만 한 줄 메모 상자로 남긴다 */
+  .c-sum.memo{margin-top:6px; padding:8px 11px 8px 10px; border-radius:10px;
+              background:var(--accent-bg); border:1px solid transparent;
+              color:var(--accent2); font-size:12px; font-weight:500; line-height:1.5;
               display:-webkit-box; -webkit-line-clamp:1; -webkit-box-orient:vertical;
               overflow:hidden; word-break:keep-all; overflow-wrap:anywhere}
   .star{position:absolute; right:12px; top:12px; width:30px; height:30px; display:flex;
@@ -303,6 +297,16 @@
   .br-badge.in .d{color:var(--ok); opacity:.8}
   .br-badge.near{background:var(--sunk); color:var(--ink2)}
   .c-hero .v.br-rg{font-size:16.5px; letter-spacing:-.045em}
+
+  /* ---------------- ⚡ 당일 단타 TOP 10 ---------------- */
+  .card.dt.top1 .br-rk{background:#e8590c}
+  .dt-note{margin-top:10px; display:flex; align-items:flex-start; gap:8px;
+           padding:8px 11px; border-radius:10px; background:var(--note-bg);
+           border:1px solid var(--note-line); font-size:11.5px; line-height:1.5;
+           font-weight:500; color:var(--ink2); word-break:keep-all}
+  .dt-note .dt-lb{flex:0 0 auto; font-size:9.5px; font-weight:800; letter-spacing:.04em;
+                  color:var(--accent); padding-top:2px}
+  .dt-note .dt-t{flex:1 1 auto; min-width:0}
 
   .empty-box{border:1px dashed var(--line); border-radius:var(--r); padding:32px 18px;
              text-align:center; color:var(--muted); font-size:13px; background:var(--card);
@@ -713,6 +717,14 @@
   .ntg-v b{font-size:11px; font-weight:800}
   .ntg-b{margin-top:4px; font-size:10px; line-height:1.45; color:var(--dim);
          display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden}
+  .ntg-s{margin-top:3px; display:flex; align-items:baseline; gap:4px; flex-wrap:wrap;
+         font-size:10.5px; font-weight:700; color:var(--dim)}
+  .ntg-s b{font-size:10.5px; font-weight:800}
+  .ntgs.three{grid-template-columns:repeat(3,minmax(0,1fr))}
+  @media (max-width:519px){
+    .ntgs.three{grid-template-columns:repeat(2,minmax(0,1fr))}
+    .ntgs.three .ntg:first-child{grid-column:1 / -1}
+  }
   .pb.note p{margin:0 0 8px; font-size:12.5px; line-height:1.68; color:var(--ink)}
   .pb.note p:last-child{margin-bottom:0}
 
@@ -1009,6 +1021,7 @@
   <div class="fchips" id="fchips" hidden>
     <button class="fchip on" data-style="all">전체</button>
     <button class="fchip bry" data-style="buy_ready">🎯 매수가 도달 TOP10</button>
+    <button class="fchip" data-style="day_trade">⚡ 당일 단타</button>
     <button class="fchip" data-style="bounce">🔁 바닥 반등</button>
     <button class="fchip" data-style="pre_rally">🚀 상승 직전</button>
     <button class="fchip" data-style="breakout">📈 돌파 매매</button>
@@ -1231,12 +1244,23 @@
   function nnCls(p){ p=num(p); return p>=54?"up":(p<=46?"down":""); }
 
   var CUR="원";
-  function sumHTML(txt){
+
+  function footHTML(pills){
+    var p=(pills||[]).filter(function(x){ return !!x; });
+    return p.length? '<div class="c-foot">'+p.join("")+'</div>' : "";
+  }
+  /* 코멘트(' · '로 이은 항목)를 배지와 같은 알약 태그로 쪼갠다 */
+  function cmPills(txt){
+    var t=String(txt==null?"":txt).trim();
+    if(!t) return [];
+    return t.split(" · ").map(function(s){ return s.trim(); })
+      .filter(function(s){ return !!s; })
+      .map(function(s){ return '<span class="mtf cm">'+esc(s)+'</span>'; });
+  }
+  function memoHTML(txt){
     var t=String(txt==null?"":txt).trim();
     if(!t) return "";
-    return '<div class="c-sum"><i class="cs-bar" aria-hidden="true"></i>'+
-      '<span class="cs-t">'+t.split(" · ").map(function(s){ return esc(s); })
-        .join('<span class="cs-d"> \u00b7 </span>')+'</span></div>';
+    return '<div class="c-sum memo">'+esc(t)+'</div>';
   }
 
   function cardHTML(c, note){
@@ -1278,11 +1302,11 @@
           '<div class="tc"><div class="k">손절가</div><div class="v down">'+won(c.stop)+'</div>'+
             '<div class="s">R:R '+fix(c.rr,2)+'</div></div>'+
         '</div>'+
-        ((badge||st||c.mlp_p!=null)?'<div class="c-foot">'+(badge?'<span class="mtf'+mk+'">'+esc(badge)+'</span>':'')+
-          (st?'<span class="mtf mid">'+esc(st.l)+' '+n(st.v)+'</span>':'')+
-          (c.mlp_p!=null?'<span class="mtf nn '+nnCls(c.mlp_p)+'">AI <b>'+n(c.mlp_p)+'</b>%</span>':'')+'</div>':'')+
-        sumHTML(c.summary)+
-        (note?'<div class="c-sum memo">'+esc(note)+'</div>':'')+
+        footHTML([(badge?'<span class="mtf'+mk+'">'+esc(badge)+'</span>':''),
+          (st?'<span class="mtf mid">'+esc(st.l)+' '+n(st.v)+'</span>':''),
+          (c.mlp_p!=null?'<span class="mtf nn '+nnCls(c.mlp_p)+'">AI <b>'+n(c.mlp_p)+'</b>%</span>':'')]
+          .concat(cmPills(c.summary)))+
+        memoHTML(note)+
       '</div>'+
       '<button class="star'+(starred?' on':'')+'" data-star="'+esc(c.code)+'" aria-label="관심종목">'+
         starSVG(!!starred)+'</button></article>';
@@ -1443,6 +1467,8 @@
   var STYLE_INFO={
     buy_ready:{t:"🎯 매수가 도달 TOP 10",
                d:"매수가 도달·근접 중 점수·수급 상위 10종목"},
+    day_trade:{t:"⚡ 당일 단타 TOP 10",
+               d:"장중 목표 +2~4.5% · 타이트한 손절 -1.5~2.5%"},
     all:{t:"기법 전체", d:"차트·타점·대가기법·수급 신호를 모두 훑은 종목"},
     bounce:{t:"바닥 반등", d:"저점권에서 과매도 탈출·거래량 유입이 겹친 종목"},
     pre_rally:{t:"상승 직전", d:"이평·볼린저 압축에 거래량 고갈 — 상승 준비 구간"},
@@ -1673,12 +1699,61 @@
           '<div class="tc"><div class="k">손익비</div><div class="v">'+fix(c.rr,2)+'</div>'+
             '<div class="s">'+(c.rr>=2?"손익비 양호":(c.rr>=1?"손익비 보통":(c.rr>0?"손익비 불리":"-")))+'</div></div>'+
         '</div>'+
-        ((su||c.mlp_p!=null||isNum(it.flow)||it.src==="rec")?'<div class="c-foot">'+
-          (su?'<span class="mtf mid">'+esc(su)+'</span>':'')+
-          (c.mlp_p!=null?'<span class="mtf nn '+nnCls(c.mlp_p)+'">AI <b>'+n(c.mlp_p)+'</b>%</span>':'')+
-          (isNum(it.flow)?'<span class="mtf">수급 '+n(it.flow)+'</span>':'')+
-          (it.src==="rec"?'<span class="mtf mid">추천 이력</span>':'')+'</div>':'')+
-        sumHTML(c.summary)+
+        footHTML([(su?'<span class="mtf mid">'+esc(su)+'</span>':''),
+          (c.mlp_p!=null?'<span class="mtf nn '+nnCls(c.mlp_p)+'">AI <b>'+n(c.mlp_p)+'</b>%</span>':''),
+          (isNum(it.flow)?'<span class="mtf">수급 '+n(it.flow)+'</span>':''),
+          (it.src==="rec"?'<span class="mtf mid">추천 이력</span>':'')]
+          .concat(cmPills(c.summary)))+
+      '</div>'+
+      '<button class="star'+(starred?' on':'')+'" data-star="'+esc(c.code)+'" aria-label="관심종목">'+
+        starSVG(!!starred)+'</button></article>';
+  }
+
+  /* ---------------- ⚡ 당일 단타 TOP 10 ---------------- */
+  function dtRows(){
+    var L=(state.load&&state.load.lists)||{};
+    return L.day_trade||[];
+  }
+
+  function dtCard(it,rank){
+    var d=state.load||{};
+    var c=(d.stocks||{})[it.code];
+    if(!c) return "";
+    var g=gradeOf(num(c.score));
+    var starred=state.watch[c.code];
+    var unit=CUR?'<span class="won">'+CUR+'</span>':"";
+    var rr=num(it.dt_rr);
+    return '<article class="card dt'+(rank===1?" top1":"")+' '+g.c+'" data-code="'+esc(c.code)+'">'+
+      '<div class="tap" data-open="'+esc(c.code)+'" role="button" tabindex="0">'+
+        '<div class="c-top">'+
+          '<div class="c-nm"><div class="n"><span class="br-rk">#'+rank+'</span>'+esc(c.name)+'</div>'+
+            '<div class="c-tag">'+(c.ind?'<span class="ind">'+esc(c.ind)+'</span>':'')+
+              '<span class="mk">'+esc(c.market||"")+' '+esc(c.code||"")+'</span></div></div>'+
+          '<span class="c-score"><b>'+n(c.score)+'<small>점</small></b>'+
+            '<i>'+esc(c.stance||g.l)+'</i></span>'+
+        '</div>'+
+        '<div class="br-badge in"><span class="t">⚡ '+esc(it.dt_tag||"당일 단타")+'</span>'+
+          '<span class="d">손익비 '+fix(it.dt_rr,2)+'</span></div>'+
+        '<div class="c-hero">'+
+          '<div class="hcol"><span class="lb">현재가</span>'+
+            '<span class="v">'+won(c.price)+unit+'</span>'+
+            '<span class="sub '+cls(c.chg)+'">'+pct(c.chg)+'</span></div>'+
+          '<div class="hcol r"><span class="lb">단타 매수 기준</span>'+
+            '<span class="v br-rg">'+won(c.price)+unit+'</span>'+
+            '<span class="sub">현재가 부근 분할</span></div>'+
+        '</div>'+
+        '<div class="trade">'+
+          '<div class="tc tgt"><div class="k">당일 목표가</div><div class="v up">'+won(it.dt_target)+'</div>'+
+            '<div class="s up">'+(isNum(it.dt_pct)?sgn(it.dt_pct)+fix(it.dt_pct,1)+"%":"-")+'</div></div>'+
+          '<div class="tc"><div class="k">빠른 손절가</div><div class="v down">'+won(it.dt_stop)+'</div>'+
+            '<div class="s">'+(isNum(it.dt_stop_pct)?fix(it.dt_stop_pct,1)+"%":"-")+'</div></div>'+
+          '<div class="tc"><div class="k">손익비</div><div class="v">'+fix(it.dt_rr,2)+'</div>'+
+            '<div class="s">'+(rr>=1.5?"단타 양호":(rr>=1?"보통":"불리"))+'</div></div>'+
+        '</div>'+
+        footHTML(cmPills(c.summary).concat(['<span class="mtf cm">장 마감 전 청산</span>']))+
+        '<div class="dt-note"><span class="dt-lb">POINT</span><span class="dt-t">'+
+          esc(it.dt_basis||"ATR 변동성·수급 종합")+
+          ' · 목표·손절에 닿으면 즉시 정리</span></div>'+
       '</div>'+
       '<button class="star'+(starred?' on':'')+'" data-star="'+esc(c.code)+'" aria-label="관심종목">'+
         starSVG(!!starred)+'</button></article>';
@@ -1710,6 +1785,18 @@
       $("sec-desc").textContent=TAB_DESC.watch;
       el.innerHTML=watchCards();
       $("sec-c").textContent=all.length+"종목";
+      return;
+    }
+    if(state.style==="day_trade"){
+      var dts=dtRows();
+      var dinfo=STYLE_INFO.day_trade;
+      $("sec-title").textContent=dinfo.t;
+      $("sec-desc").textContent=dinfo.d;
+      el.innerHTML=dts.map(function(it,i){ return dtCard(it, it.rank||i+1); }).join("")||
+        '<div class="empty-box">지금은 당일 단타에 알맞은 종목이 없습니다.<br>'+
+        '변동성과 거래대금이 함께 붙은 종목이 나타나면 여기에 모입니다.</div>';
+      $("sec-c").textContent=dts.length+"종목";
+      syncChips();
       return;
     }
     if(state.style==="buy_ready"){
@@ -1753,7 +1840,7 @@
 
   function selectTab(name){
     state.tab=name;
-    if(name==="top" && state.style!=="buy_ready") state.style="all";
+    if(name==="top" && state.style!=="buy_ready" && state.style!=="day_trade") state.style="all";
     if(name!=="sector") state.sector=null;
     [].forEach.call(document.querySelectorAll(".tab"),function(t){
       t.classList.toggle("on", t.getAttribute("data-tab")===name);
@@ -1776,7 +1863,7 @@
     state.style=k;
     sset("analyst:style", state.style);
     // 기법 필터는 기법별 탭에서 본다(추천 탭의 '전체'는 오늘의 추천 종목으로 돌아간다)
-    if(state.tab==="top" && k!=="buy_ready" && k!=="all"){ selectTab("style"); return; }
+    if(state.tab==="top" && k!=="buy_ready" && k!=="day_trade" && k!=="all"){ selectTab("style"); return; }
     renderList();
   });
 
@@ -2240,14 +2327,17 @@
         '<span class="hz">'+esc(t.horizon||"")+'</span></div>'+
       '<div class="ntg-v">'+won(p)+(CUR?'<em>'+CUR+'</em>':'')+
         '<b class="'+cls(pc)+'">'+sgn(pc)+fix(pc,1)+'%</b></div>'+
+      (t.stop!=null?'<div class="ntg-s"><span>빠른 손절</span><b>'+won(t.stop)+'</b>'+
+        '<b class="'+cls(t.stop_pct)+'">'+sgn(t.stop_pct)+fix(t.stop_pct,1)+'%</b></div>':'')+
       (t.basis_brief||t.basis?'<div class="ntg-b">'+esc(t.basis_brief||t.basis)+'</div>':'')+
     '</div>';
   }
   function noteHTML(a){
-    var s=a.short_target, m=a.mid_target;
-    if(!a.comment && !s && !m) return "";
+    var dt=a.day_target, s=a.short_target, m=a.mid_target;
+    if(!a.comment && !dt && !s && !m) return "";
     var out='<div class="pb note"><div class="who">ANALYST NOTE</div>';
-    if(s||m) out+='<div class="ntgs">'+tgtBadgeHTML(s)+tgtBadgeHTML(m)+'</div>';
+    if(dt||s||m) out+='<div class="ntgs'+(dt&&s&&m?" three":"")+'">'+
+      tgtBadgeHTML(dt)+tgtBadgeHTML(s)+tgtBadgeHTML(m)+'</div>';
     var ps=(a.note_paras&&a.note_paras.length)?a.note_paras:(a.comment?[a.comment]:[]);
     out+=ps.map(function(t){ return '<p>'+esc(t)+'</p>'; }).join("");
     out+='</div>';

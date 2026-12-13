@@ -11,6 +11,7 @@ GET /api/search?q=       전 종목(all_stocks: 이름·코드·초성) + 네이
 """
 
 import json
+import math
 import os
 import re
 import sqlite3
@@ -32,6 +33,7 @@ SETUP_KEYS = ("bounce", "pre_rally", "breakout", "pullback")
 SETUP_N = 10        # 타점별 추천 종목 수(/api/load 64KB 유지)
 TOP_N = 15          # 탭별 카드 수
 BUY_READY_N = 10    # 🎯 매수가 도달 TOP 10 종목 수
+DAY_TRADE_N = 10    # ⚡ 당일 단타 TOP 10 종목 수
 BUY_NEAR_LO = 0.985 # 매수가 하단 -1.5%까지는 '근접'으로 본다
 BUY_NEAR_HI = 1.02  # 매수가 상단 +2%까지는 '근접'으로 본다
 BUY_RR_FULL = 4.0   # 손익비 만점 기준(4.0 이상이면 100점)
@@ -120,6 +122,39 @@ def favicon():
 
 
 # ------------------------------------------------------------------ helpers
+def _recs_v2_done(conn):
+    try:
+        row = conn.execute("SELECT v FROM meta WHERE k='recs_v2_seeded'").fetchone()
+        return bool(row and row[0] == "1")
+    except sqlite3.Error:
+        return False
+
+
+def _migrate_recs_v2(conn, seed):
+    """1회성: 목표가 +5% 하한 보정 전에 시드된 복기 이력을 최신 보정본으로 맞춘다.
+
+    '함께 쓰기'로 격리된 DATA_DIR DB는 예전 시드 75건이 남아 승률이 83%로 보였다.
+    시뮬(sim) 행과 2026-12-11 이전 행을 시드 값으로 UPDATE하고, 없으면 INSERT한다.
+    """
+    upd_cols = ["rec_price", "buy_low", "buy_high", "target_price", "stop_price",
+                "score", "mlp_prob", "status", "resolved_date", "hold_days",
+                "max_ret", "min_ret", "final_ret", "vol_ratio", "flip_day",
+                "review_note", "updated_at"]
+    upd = ("UPDATE recommendation_history SET " + ",".join("%s=?" % c for c in upd_cols) +
+           " WHERE rec_date=? AND code=?")
+    ins_cols = ["rec_date", "code", "name"] + upd_cols + ["source", "created_at"]
+    ins = ("INSERT OR IGNORE INTO recommendation_history (%s) VALUES (%s)"
+           % (",".join(ins_cols), ",".join("?" for _ in ins_cols)))
+    for r in (seed.get("recs") or []):
+        if not (r.get("source") == "sim" or str(r.get("rec_date") or "") < "2026-12-11"):
+            continue
+        cur = conn.execute(upd, [r.get(c) for c in upd_cols] +
+                           [r.get("rec_date"), r.get("code")])
+        if not cur.rowcount:
+            conn.execute(ins, [r.get(c) for c in ins_cols])
+    conn.execute("INSERT OR REPLACE INTO meta (k, v) VALUES ('recs_v2_seeded', '1')")
+
+
 def _ensure_seeded(conn):
     try:
         has_tbl = conn.execute(
@@ -127,7 +162,8 @@ def _ensure_seeded(conn):
         ).fetchone()
         cnt = conn.execute("SELECT COUNT(*) FROM recommendation_history").fetchone()[0] if has_tbl else 0
         has_mlp = conn.execute("SELECT 1 FROM meta WHERE k='mlp_model'").fetchone()
-        if has_tbl and cnt > 0 and has_mlp:
+        v2_done = _recs_v2_done(conn)
+        if has_tbl and cnt > 0 and has_mlp and v2_done:
             return
         import _seed_recs
         seed = _seed_recs.load_seed()
@@ -155,6 +191,8 @@ def _ensure_seeded(conn):
         if not has_mlp:
             for k, v in (seed.get("metas") or {}).items():
                 conn.execute("INSERT OR IGNORE INTO meta (k, v) VALUES (?, ?)", (k, v))
+        if has_tbl and not v2_done:
+            _migrate_recs_v2(conn, seed)
         conn.commit()
     except Exception:                                       # noqa: BLE001
         pass
@@ -449,6 +487,86 @@ def _simple_card(code, name, market, price, chg, score, lo, hi, target, stop, rr
             "mtf_score": None, "mtf_badge": "", "su": [], "an": None, "mlp_p": None}
 
 
+def _day_liq_score(value, us):
+    """하루 평균 거래대금(원·달러)으로 본 단타 유동성 점수 — 로그 스케일 0~100."""
+    if value <= 0:
+        return 0.0
+    lo, hi = (1e7, 1e9) if us else (1e9, 3e11)
+    s = (math.log10(value) - math.log10(lo)) / (math.log10(hi) - math.log10(lo)) * 100.0
+    return max(0.0, min(100.0, s))
+
+
+def _day_atr_score(p):
+    """당일 단타에 알맞은 변동성(ATR%) 점수 — 2~3.5%가 가장 좋고 너무 낮거나 높으면 깎는다."""
+    if p <= 1.0:
+        return 20.0
+    if p < 2.0:
+        return 20.0 + (p - 1.0) * 40.0
+    if p <= 3.5:
+        return 60.0 + (p - 2.0) * (40.0 / 1.5)
+    if p <= 5.0:
+        return 100.0 - (p - 3.5) * (20.0 / 1.5)
+    if p <= 7.0:
+        return 80.0 - (p - 5.0) * 15.0
+    return max(15.0, 50.0 - (p - 7.0) * 10.0)
+
+
+def day_trade_ready(conn, items, n=DAY_TRADE_N):
+    """⚡ 당일 단타 TOP n — 유동성·변동성·타점·수급을 종합한 당일 단타 적합도 순.
+
+    거래대금/거래량 유동성(30) + ATR 적정 변동성(28) + 돌파·상승직전 타점(24)
+    + 단기 수급(18)을 합산한다. 관리·거래정지·투자경고 종목은 뺀다.
+    /api/load 64KB를 지키려고 경량 필드만 돌려준다(카드는 호출부에서 재사용).
+    """
+    blocked = blocked_codes(conn)
+    cand = []
+    for _, a in items:
+        code = a.get("code")
+        if not code or code in blocked:
+            continue
+        sig = a.get("signals") or {}
+        chart = a.get("chart") or {}
+        flow = a.get("flow") or {}
+        scores = a.get("scores") or {}
+        setup = (a.get("setups") or {}).get("scores") or {}
+        try:
+            price = float(a.get("price") or 0)
+            avg_vol = float(flow.get("avg_volume20") or 0)
+            atrp = float((sig.get("atr") or {}).get("pct") or 0)
+        except (TypeError, ValueError):
+            continue
+        if price <= 0 or atrp <= 0:
+            continue
+        liq = _day_liq_score(price * avg_vol, analyst.is_us_market(a.get("market")))
+        if liq < 30:                        # 거래대금이 너무 얇으면 단타 대상에서 뺀다
+            continue
+        atr_s = _day_atr_score(atrp)
+        if atr_s < 25:                      # 변동성이 너무 작아 당일 +2% 목표가 안 나오는 종목
+            continue
+        mom = max(float(setup.get("breakout") or 0), float(setup.get("pre_rally") or 0))
+        flow_s = float(scores.get("flow") or flow.get("score") or 50)
+        q = liq * 0.30 + atr_s * 0.28 + mom * 0.24 + flow_s * 0.18
+        dt = analyst.compute_day_target(a)
+        if not dt or (dt.get("rr") or 0) < 1.0:   # 목표가 손절폭보다 작은 자리는 단타에서 뺀다
+            continue
+        rrb = min(float(dt["rr"]), 2.5) / 2.5 * 100.0
+        cand.append((q * 0.8 + rrb * 0.2, dt, a))
+    cand.sort(key=lambda t: -t[0])
+
+    out = []
+    for q, dt, a in cand:
+        out.append({"code": a["code"],
+                    "dt_target": dt["price"], "dt_pct": dt["pct"],
+                    "dt_stop": dt["stop"], "dt_stop_pct": dt["stop_pct"],
+                    "dt_rr": dt.get("rr"),
+                    "dt_tag": dt.get("tag") or dt.get("basis_brief") or "",
+                    "dt_basis": dt.get("basis_brief") or "",
+                    "q": round(q, 1)})
+        if len(out) >= n:
+            break
+    return out
+
+
 def buy_ready(conn, items, n=BUY_READY_N):
     """추천 매수가에 도달(없으면 근접)한 종목 TOP n — 점수·손익비·수급 종합 순.
 
@@ -654,6 +772,23 @@ def load():
                 buy_cards[b["code"]] = card      # 추천 당시 매수가가 지금 시나리오와 다른 종목
             b["rank"] = rank
             lists["buy_ready"].append(b)
+
+        # ⚡ 당일 단타 TOP 10 — 카드도 함께 실어 준다(같은 종목은 재사용)
+        try:
+            dts = day_trade_ready(conn, items)
+        except (sqlite3.Error, ValueError):
+            dts = []
+        lists["day_trade"] = []
+        for rank, d in enumerate(dts, 1):
+            code = d["code"]
+            if code not in cards:
+                a = by_code.get(code)
+                if a is None:
+                    continue
+                cards[code] = analyst.pick_fields(a)
+            d.pop("q", None)
+            d["rank"] = rank
+            lists["day_trade"].append(d)
 
         # sector_map은 cards에 포함된 종목만 유지해 초기 페이로드를 64KB 미만으로 유지
         sector_map = {k: [c for c in v if c in cards] for k, v in sector_map.items()}
