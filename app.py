@@ -22,7 +22,7 @@ import subprocess
 import sys
 import threading
 
-from flask import Flask, jsonify, request, send_from_directory
+from flask import Flask, jsonify, make_response, request, send_from_directory
 
 import analyst
 import build_db
@@ -92,8 +92,22 @@ self.addEventListener('fetch', (event) => {
 
 @app.get("/")
 def index_page():
-    """웹사이트 첫 화면(PWA)."""
-    return send_from_directory(HERE, "index.html", max_age=0)
+    """웹사이트 첫 화면(PWA).
+
+    APK·WebView가 예전 index.html을 캐시해 새 화면(정량 칩·여백 수정)이 안 뜨는 문제가 있어,
+    화면 파일은 어떤 캐시에도 남지 않게 no-store 헤더를 함께 보낸다.
+    """
+    resp = make_response(send_from_directory(HERE, "index.html", max_age=0))
+    resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+    resp.headers["Pragma"] = "no-cache"
+    resp.headers["Expires"] = "0"
+    # 예전 파일로 304(Not Modified)가 돌아가지 않게 검증자도 함께 지운다
+    for h in ("ETag", "Last-Modified"):
+        try:
+            del resp.headers[h]
+        except KeyError:
+            pass
+    return resp
 
 
 @app.get("/manifest.json")

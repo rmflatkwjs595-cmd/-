@@ -2652,6 +2652,517 @@ def compute_day_target(a):
     }
 
 
+NOTE_DISC_NOISE = ("주식선물", "가격제한폭", "시장조성", "유동성공급", "주주명부",
+                   "사업보고서", "분기보고서", "반기보고서", "증권신고서", "투자설명서",
+                   "조회공시", "풍문", "권리락", "의결권", "주식매수선택권", "기업설명회")
+NOTE_DISC_MAP = (
+    (("단일판매", "공급계약", "수주", "납품"), "수주·공급계약 공시"),
+    (("자사주", "소각"), "자사주 매입·소각"),
+    (("배당",), "배당 공시"),
+    (("증설", "신설", "공장"), "증설·투자 공시"),
+    (("합병", "분할", "인수", "매각"), "지배구조 공시"),
+    (("특허", "승인", "허가", "임상"), "기술·승인 공시"),
+    (("최대주주", "지분"), "지분 변동 공시"),
+    (("흑자", "영업이익", "매출", "실적"), "실적 공시"),
+    (("협약", "MOU", "제휴"), "제휴·협약"),
+)
+NOTE_THEMES = (
+    ("AI", ("AI", "인공지능", "생성형", "LLM", "데이터센터", "클라우드", "보안")),
+    ("반도체", ("반도체", "HBM", "D램", "파운드리", "메모리", "웨이퍼", "칩")),
+    ("수주", ("수주", "공급계약", "단일판매", "납품", "수혜")),
+    ("로봇", ("로봇", "자동화", "휴머노이드")),
+    ("방산", ("방산", "국방", "미사일", "함정")),
+    ("조선", ("조선", "선박", "LNG선")),
+    ("원전", ("원전", "원자력", "SMR", "송전", "전력망", "변압기")),
+    ("2차전지", ("2차전지", "배터리", "양극재", "음극재", "전고체")),
+    ("바이오", ("바이오", "신약", "임상", "헬스케어", "의료기기", "제약")),
+    ("주주환원", ("자사주", "소각", "배당", "주주환원")),
+    ("실적", ("실적", "어닝", "영업이익", "흑자", "턴어라운드", "수익성", "이익")),
+    ("성장", ("성장", "확장", "다변화", "신사업", "증설", "모멘텀")),
+)
+NOTE_NEG_GENERIC = ("우려", "주의", "리스크", "변동성", "부담", "논란", "risk", "concern")
+NOTE_US_KO = {
+    "beat": "실적 상회", "beats": "실적 상회", "growth": "성장", "deal": "계약·인수",
+    "upgrade": "투자의견 상향", "upgrades": "투자의견 상향", "record": "사상 최대",
+    "surge": "급등", "jump": "급등", "rally": "반등", "profit": "이익 개선",
+    "buyback": "자사주 매입", "dividend": "배당", "approval": "승인", "contract": "계약",
+    "partnership": "제휴", "ai": "AI", "chip": "반도체", "chips": "반도체",
+    "raises": "목표가 상향", "raise": "목표가 상향", "wins": "수주", "forecast": "전망",
+    "earnings": "실적", "revenue": "매출", "margin": "마진", "expansion": "확장",
+    "loss": "손실", "miss": "실적 하회", "sinks": "급락", "falls": "하락",
+    "lawsuit": "소송", "probe": "조사", "cut": "감축", "layoffs": "감원",
+}
+
+
+def _nv(v, d=0.0):
+    try:
+        f = float(v)
+        return f if f == f else d
+    except (TypeError, ValueError):
+        return d
+
+
+def _themes(text, limit=2):
+    out = []
+    t = str(text or "")
+    for label, keys in NOTE_THEMES:
+        if label in out:
+            continue
+        if any(k.lower() in t.lower() for k in keys):
+            out.append(label)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _clean_title(s, lim=30):
+    s = " ".join(str(s or "").split())
+    if len(s) > lim:
+        s = s[:lim - 1].rstrip() + "…"
+    return s
+
+
+def _disc_label(title):
+    t = str(title or "")
+    for keys, label in NOTE_DISC_MAP:
+        if any(k in t for k in keys):
+            return label
+    return ""
+
+
+def _first_disc(discs, trade_date=None):
+    """의미 있는 최근 공시 하나 — 잡음(주식선물·가격제한폭)과 오래된 공시는 건너뛴다."""
+    import datetime as _dt
+    try:
+        base = _dt.date.fromisoformat(str(trade_date)[:10]) if trade_date else None
+    except ValueError:
+        base = None
+    for d in discs or []:
+        t = str(d.get("title") or "")
+        if not t or any(k in t for k in NOTE_DISC_NOISE):
+            continue
+        label = _disc_label(t)
+        if not label:
+            continue
+        dt = str(d.get("dt") or "")
+        md = ""
+        if len(dt) >= 10 and dt[4] == "-":
+            try:
+                md = "%d/%d" % (int(dt[5:7]), int(dt[8:10]))
+                if base:
+                    age = (base - _dt.date.fromisoformat(dt[:10])).days
+                    if age > 45:
+                        continue
+            except ValueError:
+                md = ""
+        return md, label
+    return None
+
+
+def _first_research(res_list):
+    """증권가 리포트 중 테마가 읽히는 제목을 먼저 고른다."""
+    items = [(str(r.get("title") or "").strip(), str(r.get("broker") or "").strip())
+             for r in (res_list or []) if str(r.get("title") or "").strip()]
+    if not items:
+        return None
+    for t, b in items:
+        if _themes(t, 1):
+            return t, b
+    return items[0]
+
+
+def _flow_weak(us, flow):
+    if us:
+        b, s = _nv(flow.get("buy_vol20")), _nv(flow.get("sell_vol20"))
+        if b and s:
+            return (b / s) <= 0.88
+        return _nv(flow.get("score"), 50.0) <= 40
+    f20, o20 = _nv(flow.get("foreign_net20")), _nv(flow.get("organ_net20"))
+    if f20 or o20:
+        return f20 <= 0 and o20 <= 0
+    return _nv(flow.get("score"), 50.0) <= 40
+
+
+def _flow_strong(us, flow):
+    if us:
+        b, s = _nv(flow.get("buy_vol20")), _nv(flow.get("sell_vol20"))
+        if b and s:
+            return (b / s) >= 1.12
+        return _nv(flow.get("score"), 50.0) >= 65
+    f20, o20 = _nv(flow.get("foreign_net20")), _nv(flow.get("organ_net20"))
+    if f20 or o20:
+        return f20 > 0 and o20 > 0
+    return _nv(flow.get("score"), 50.0) >= 65
+
+
+def _rot(items, seed, n):
+    """실제로 확인된 근거 중 n개를 종목마다 다른 조합으로 골라 문장이 반복되지 않게 한다."""
+    if not items:
+        return []
+    off = sum(ord(ch) for ch in str(seed or "")) % len(items)
+    out = [items[off]]
+    i = off + 1
+    while len(out) < min(n, len(items)):
+        out.append(items[i % len(items)])
+        i += 1
+    return out
+
+
+def analyst_note_paras(c):
+    """종목 리포트 3문단 — 칩 숫자를 옮겨 적지 않고 실제 근거로 해석해 짧게 쓴다.
+
+    1) 투자의견 + 현재가·밴드 위치 + 밸류·실적/수급 1줄 판단
+    2) 공시·증권가 리포트·뉴스 모멘텀(왜 주목받는지) + 그 종목에 실제로 걸린 리스크
+    3) 투자의견과 같은 방향의 단기·중장기 전략 + 스윙·중장기 목표가·손절가
+    """
+    us = bool(c.get("us"))
+    name = str(c.get("name") or "")
+    industry = str(c.get("industry") or "")
+    close = _nv(c.get("close"))
+    score = _nv(c.get("score"), 50.0)
+    fm = c["fm"]
+    q = c.get("q") or {}
+    news = c.get("news") or {}
+    flow = c.get("flow") or {}
+    chart = c.get("chart") or {}
+    analog = c.get("analog") or {}
+    mtf = c.get("mtf") or {}
+    masters = c.get("masters") or {}
+    rise = c.get("rise") or {}
+    rating = str(c.get("rating") or "")
+    buy_lo, buy_hi = c.get("buy_lo"), c.get("buy_hi")
+    stop = c.get("stop")
+    short_val, short_pct = c.get("short_val"), _nv(c.get("short_pct"))
+    mid_val, mid_pct = c.get("mid_val"), _nv(c.get("mid_pct"))
+    ct = _nv(c.get("ct"))
+    rsi = _nv(c.get("rsi"), 50.0)
+    reduce = score < 45
+    hold = 45 <= score < 58
+    buy = score >= 68
+
+    # ---------------------------------------------------- 재무 해석 (숫자 나열 대신)
+    per = _nv(q.get("per"))
+    fwd = _nv(q.get("fwd_per"))
+    pbr = _nv(q.get("pbr"))
+    roe = _nv(q.get("roe"))
+    op = q.get("op")
+    rev_yoy = q.get("rev_yoy")
+    opm = q.get("opm")
+    opm_prev = q.get("opm_prev")
+    opm_trend = str(q.get("opm_trend") or "")
+    debt = _nv(q.get("debt_ratio"))
+    retain = _nv(q.get("retained_ratio"))
+    inv_yoy = _nv(q.get("inv_yoy"), None)
+    ar_yoy = _nv(q.get("ar_yoy"), None)
+    fcf = _nv(q.get("fcf"), None)
+
+    deficit = (op is not None and _nv(op) <= 0)
+    if deficit:
+        earn_c = ("외형 성장·영업적자" if _nv(rev_yoy, -99) >= 5 else "영업적자 지속")
+    elif _nv(rev_yoy, 0) >= 12 and opm_trend == "개선":
+        earn_c = "성장·수익성 개선"
+    elif _nv(rev_yoy, 0) >= 12:
+        earn_c = "두 자릿수 성장"
+    elif _nv(rev_yoy, 0) >= 4 and opm_trend == "개선":
+        earn_c = "완만한 성장·수익성 개선"
+    elif _nv(rev_yoy, 0) >= 4:
+        earn_c = "완만한 성장"
+    elif rev_yoy is not None and _nv(rev_yoy) <= -3:
+        earn_c = "매출 역성장"
+    elif opm_trend == "개선":
+        earn_c = "수익성 개선"
+    elif opm_trend == "둔화":
+        earn_c = "수익성 둔화"
+    else:
+        earn_c = "실적 제자리"
+
+    hi_per = 45.0 if us else 30.0
+    val_c = ""
+    val_bad = False
+    if per > 0 and fwd > 0:
+        if fwd <= per * 0.92:
+            val_c = "선행 PER %.0f배" % fwd
+        elif fwd >= per * 1.08:
+            val_c, val_bad = "선행 PER 부담", True
+        elif per >= hi_per:
+            val_c, val_bad = "고평가 부담", True
+        else:
+            val_c = "밸류 부담 제한"
+    elif per > 0:
+        if per >= hi_per:
+            val_c, val_bad = "고평가 부담", True
+        elif per <= (12.0 if us else 7.0):
+            val_c = "저평가"
+        else:
+            val_c = "무난한 밸류"
+    elif pbr > 0 and roe > 0:
+        val_c = ("ROE %d%% 뒷받침" % int(round(roe))) if roe >= 12 else ""
+
+    if _flow_strong(us, flow):
+        flow_c = "매수 거래대금 우위" if us else "외국인·기관 매수세"
+    elif _flow_weak(us, flow):
+        flow_c = "매수 거래대금 열위" if us else "외국인·기관 이탈"
+    else:
+        flow_c = "중립 수급"
+
+    # ---------------------------------------------------- 1문단: 투자의견 + 위치 + 판단
+    if buy_hi and close > buy_hi:
+        pos_v = "밴드 상단 +%.1f%% 위" % ((close / buy_hi - 1) * 100.0)
+    elif buy_lo and close < buy_lo:
+        pos_v = "밴드 하단 %.1f%% 아래" % ((close / buy_lo - 1) * 100.0)
+    elif buy_lo and buy_hi:
+        pos_v = "밴드 안"
+    else:
+        pos_v = ""
+
+    head = "[투자의견: %s] %s%s" % (rating, fm(close), "는" if us else "은")
+    head += (" " + pos_v + " —") if pos_v else " —"
+
+    if buy:
+        weak = deficit or (rev_yoy is not None and _nv(rev_yoy) <= -3) or val_bad
+        if val_c and not val_bad:
+            body = "%s에 %s, %s" % (earn_c, val_c,
+                                    "실적 확인이 필요합니다" if weak
+                                    else "중장기 우상향 근거 유효")
+        else:
+            body = "%s%s %s, %s" % (
+                earn_c, josa(earn_c, ("이지만", "지만"))[len(earn_c):], val_c or flow_c,
+                "실적 확인이 필요합니다" if weak else "중장기 우상향 근거 유효")
+    elif score >= 58:
+        if _flow_strong(us, flow):
+            body = "%s에 %s, 분할 접근이 유효합니다" % (earn_c, flow_c)
+        else:
+            body = "%s%s %s%s 확인 후 분할이 맞습니다" % (
+                earn_c, josa(earn_c, ("이지만", "지만"))[len(earn_c):],
+                flow_c, josa(flow_c, ("이라", "라"))[len(flow_c):])
+    elif hold:
+        cons_c = "·".join((["밸류 부담"] if val_bad else []) + [flow_c])
+        body = "%s%s %s%s 관망이 낫습니다" % (
+            earn_c, josa(earn_c, ("이지만", "지만"))[len(earn_c):],
+            cons_c, josa(cons_c, ("이라", "라"))[len(cons_c):])
+    else:
+        why = []
+        if deficit:
+            why.append("영업적자")
+        elif rev_yoy is not None and _nv(rev_yoy) <= -3:
+            why.append("매출 역성장")
+        if opm_trend == "둔화":
+            why.append("수익성 둔화")
+        if _flow_weak(us, flow):
+            why.append("수급 이탈" if not us else "수급 열위")
+        if val_bad:
+            why.append("고평가 부담")
+        if rsi >= 70:
+            why.append("단기 과열")
+        if ct and ct <= close * 1.02:
+            why.append("목표가 하회")
+        if _nv(chart.get("vol_ratio"), 1.0) < 0.8:
+            why.append("거래량 부족")
+        if not why:
+            why.append("차트 약세")
+        why_v = "·".join([why[0]] + _rot(why[1:], c.get("code"), 1)) if len(why) > 1 else why[0]
+        body = "%s%s 신규 진입은 보류" % (why_v, josa(why_v, ("으로", "로"))[len(why_v):])
+    p1 = "%s %s." % (head, body)
+
+    # ---------------------------------------------------- 2문단: 모멘텀 + 실제 리스크
+    res = _first_research(news.get("research"))
+    disc = _first_disc(news.get("disclosures"), c.get("trade_date"))
+    hit_pos = [str(x).strip() for x in (news.get("hit_pos") or []) if str(x).strip()]
+
+    cat = ""
+    if not us and res:
+        t, b = res
+        themes = _themes(t)
+        lead = ("%s '%s' 리포트" % (b, _clean_title(t, 18)) if b
+                else "'%s' 리포트" % _clean_title(t, 20))
+        if disc:
+            md, label = disc
+            extra = ("%s %s" % (md, label)) if md else label
+            if len(lead) + len(extra) <= 34:
+                lead += "·" + extra
+                themes = themes or _themes(label)
+        cat = "%s가 %s 모멘텀을 뒷받침합니다." % (
+            lead, "·".join(themes) if themes else "재평가")
+    elif not us and disc:
+        md, label = disc
+        themes = _themes(label)
+        cat = "%s %s가 %s 재료로 작용했습니다." % (
+            md, label, "·".join(themes) if themes else "단기")
+    if not cat and hit_pos:
+        if us:
+            pos_ko = []
+            for k in hit_pos[:4]:
+                for ko in NOTE_US_KO.get(k.lower(), "").split("·"):
+                    if ko and ko not in pos_ko:
+                        pos_ko.append(ko)
+            kw = "·".join(pos_ko[:2])
+            themes = [t for t in _themes(" ".join(pos_ko))
+                      if not any(t in k or k in t for k in pos_ko)]
+            if not pos_ko:
+                cat = "외신 키워드만으로는 모멘텀을 특정하기 어려운 구간입니다."
+            elif _nv(news.get("score"), 50.0) <= 38:
+                cat = "외신 %s 보도는 악재성 기사와 엇갈립니다." % kw
+            elif themes:
+                cat = "외신 %s 보도로 %s 재료가 붙었습니다." % (kw, "·".join(themes[:2]))
+            else:
+                cat = (_rot((
+                    "외신 %s 보도로 뉴스 톤이 살아났습니다",
+                    "외신 %s 키워드가 잡히며 재료가 붙었습니다",
+                    "외신 %s 기사가 이어지며 관심이 옮겨붙었습니다",
+                ), c.get("code"), 1)[0]) % kw + "."
+        else:
+            pick = None
+            for it in (news.get("items") or [])[:10]:
+                t = str(it.get("title") or "").strip()
+                if not t or (name and name not in t):
+                    continue
+                if any(k.lower() in t.lower() for k in hit_pos) or _themes(t, 1):
+                    pick = t
+                    break
+            if pick:
+                themes = _themes(pick) or [_clean_title("·".join(hit_pos[:2]), 16)]
+                cat = "'%s' 보도로 %s 관심이 붙었습니다." % (
+                    _clean_title(pick, 26), "·".join(themes))
+            else:
+                ko = []
+                for k in hit_pos[:3]:
+                    v = NOTE_US_KO.get(k.lower(), k)
+                    if v and v not in ko:
+                        ko.append(v)
+                kw = "·".join(ko[:2]) or "재료"
+                themes = [t for t in _themes(kw) if t not in ko]
+                if themes:
+                    cat = "%s 보도로 %s 재료가 붙었습니다." % (kw, "·".join(themes[:2]))
+                else:
+                    cat = "%s 관련 보도가 이어지며 뉴스 톤이 살아났습니다." % kw
+    if not cat:
+        su_k, su_v = c.get("su_best_k") or "", _nv(c.get("su_best_v"))
+        an_n = int(_nv(analog.get("n")))
+        an_d = _nv((analog.get("median") or {}).get("d20"), None)
+        if su_v >= 62:
+            cat = "%s 타점이 %d점인 차트 자리입니다." % (su_k, int(round(su_v)))
+        elif an_n and an_d is not None and an_d >= 2.0:
+            cat = "유사 패턴 %d건의 D+20 중앙 %+.1f%%가 상승 우위입니다." % (an_n, an_d)
+        else:
+            cat = "공시·리포트 없이 차트와 수급만으로 움직이는 구간입니다."
+
+    risks = []
+    if deficit:
+        risks.append("영업적자 지속")
+    if rev_yoy is not None and _nv(rev_yoy) <= -3:
+        risks.append("매출 역성장")
+    if (opm_trend == "둔화" and opm is not None and opm_prev is not None
+            and _nv(opm) - _nv(opm_prev) <= -0.5):
+        risks.append("수익성 둔화")
+    if inv_yoy is not None and rev_yoy is not None and _nv(inv_yoy) - _nv(rev_yoy) >= 40:
+        risks.append("재고 급증")
+    if ar_yoy is not None and rev_yoy is not None and _nv(ar_yoy) - _nv(rev_yoy) >= 20:
+        risks.append("매출채권 급증")
+    if fcf is not None and fcf < 0:
+        risks.append("현금흐름 마이너스")
+    if debt >= 200 and "금융" not in industry and not us:
+        risks.append("부채비율")
+    if retain and retain < 50:
+        risks.append("얇은 자본 여력")
+    if _flow_weak(us, flow):
+        risks.append("매도 거래대금 우위" if us else "외국인·기관 순매도")
+    if rsi >= 72:
+        risks.append("RSI %.0f의 단기 과열" % rsi)
+    if per > 0 and per >= hi_per and not (fwd > 0 and fwd <= per * 0.92):
+        risks.append("이익 대비 앞선 주가")
+    if ct and ct <= close * 1.02:
+        risks.append("증권가 목표가 하회")
+    vres_n = len([p for p in (chart.get("resistances") or [])
+                  if close * 1.02 < _nv(p.get("price")) <= short_val * 1.02])
+
+    if risks:
+        risk_txt = "다만 %s 부담이 있습니다." % "·".join(
+            [risks[0]] + _rot(risks[1:], c.get("code"), 1))
+    elif vres_n >= 2:
+        risk_txt = "목표가까지 저항 %d곳이 남습니다." % vres_n
+    else:
+        neg = [str(x).strip() for x in (news.get("hit_neg") or [])
+               if str(x).strip() not in NOTE_NEG_GENERIC]
+        vr = _nv(chart.get("vol_ratio"), 1.0)
+        if neg:
+            risk_txt = "다만 %s 관련 악재성 보도는 경계 요인입니다." % _clean_title(
+                ", ".join(neg[:2]), 16)
+        elif vr and vr < 0.8:
+            risk_txt = "거래량이 60일 평균을 밑돌아 돌파 확인이 필요합니다."
+        else:
+            risk_txt = "목표가까지 거래량 동반이 필요합니다."
+    p2 = "[핵심 포인트 · 리스크] %s %s" % (cat, risk_txt)
+
+    # ---------------------------------------------------- 3문단: 단기·중장기 전략
+    su_k, su_v = c.get("su_best_k") or "", _nv(c.get("su_best_v"))
+    mtf_s = _nv(mtf.get("score"), 50.0)
+    ms = [_nv((masters.get(k) or {}).get("score")) for k in ("buffett", "lynch", "oneil")]
+    ms = [x for x in ms if x > 0]
+    mavg = (sum(ms) / len(ms)) if ms else 0.0
+    day = c.get("day") or {}
+    rw = str(rise.get("rise_window") or "")
+    rw_near = bool(rw) and str(rise.get("rise_tone") or "") != "wait"
+
+    if _flow_strong(us, flow):
+        st = int(_nv(flow.get("streak")))
+        short_ev = ("매수 거래대금 우위" if us
+                    else ("외국인·기관 %d일 연속 매수" % st if st >= 2
+                          else "외국인·기관 동반 매수"))
+    elif su_v >= 60:
+        short_ev = "%s %d점" % (su_k, int(round(su_v)))
+    elif day.get("price"):
+        short_ev = "당일 변동성"
+    elif rw_near:
+        short_ev = "상승 시점(%s)" % rw
+    else:
+        short_ev = "차트 자리"
+
+    long_ev = ""
+    if not us and res:
+        lth = _themes(res[0], 1)
+        if lth:
+            long_ev = "증권가 %s 스토리" % lth[0]
+    if not long_ev and ct > close * 1.05:
+        long_ev = "증권가 목표가 여력"
+    if not long_ev and mtf_s >= 68:
+        long_ev = "주·월봉 정합성 %d점" % int(round(mtf_s))
+    if not long_ev and mavg >= 58:
+        long_ev = "대가 평균 %d점" % int(round(mavg))
+    if not long_ev and c.get("q_long"):
+        long_ev = "실적 개선"
+    if not long_ev:
+        long_ev = "실적"
+
+    nums = "스윙 %s(+%.1f%%)·중장기 %s(+%.1f%%)·손절 %s" % (
+        fm(short_val), short_pct, fm(mid_val), mid_pct, fm(stop))
+    if reduce:
+        p3 = ("[단기·중장기 전략] 반등하면 %s(+%.1f%%) 부근 비중 축소, %s 이탈이면 손절, "
+              "중장기 %s(+%.1f%%)%s 실적 반전까지 보수적." % (
+                  fm(short_val), short_pct, fm(stop), fm(mid_val), mid_pct,
+                  "는" if us else "은"))
+    elif hold:
+        mid_p = "는" if us else josa(fm(mid_val), ("은", "는"))[len(fm(mid_val)):]
+        p3 = ("[단기·중장기 전략] %s까지 단기 대응, %s 이탈이면 손절, 중장기 %s(+%.1f%%)%s "
+              "%s%s 확인된 뒤 재평가." % (
+                  fm(short_val), fm(stop), fm(mid_val), mid_pct, mid_p,
+                  long_ev, josa(long_ev, ("이", "가"))[len(long_ev):]))
+    else:
+        if buy_lo and close < buy_lo:
+            plan = "%s 회복 뒤 분할" % fm(buy_lo)
+        elif buy_hi and close > buy_hi and buy_lo:
+            plan = "%s~%s 밴드 눌림 분할" % (fm(buy_lo), fm(buy_hi))
+        elif buy_lo and buy_hi:
+            plan = "밴드 안 분할 매수"
+        else:
+            plan = "눌림 분할"
+        p3 = ("[단기·중장기 전략] %s%s 보고 %s, 중장기는 %s — %s." % (
+            short_ev, josa(short_ev, ("을", "를"))[len(short_ev):], plan, long_ev, nums))
+        if day.get("price"):
+            p3 = p3[:-1] + " (단타 %s)" % fm(day["price"]) + "."
+
+    return [p1, p2, p3]
+
+
 def compute_targets_and_note(a):
     """차트·수급·대가기법·뉴스·과거 유사패턴을 종합해 단기·중장기 목표가와 ANALYST NOTE를 만든다.
 
@@ -2947,121 +3458,21 @@ def compute_targets_and_note(a):
     above_gap = ((close / buy_hi - 1) * 100.0) if (buy_hi and close > buy_hi) else None
     below_band = bool(buy_lo and close < buy_lo)
 
-    # 1문단: 투자의견 + 현재 위치 — 의견과 어긋나는 매수 권고 문장은 쓰지 않는다
-    if reduce:
-        why = "실적·재무 부담" if q_health == "주의" else "차트·수급 약세"
-        if band_txt and above_gap is not None:
-            p1 = "[투자의견: %s] %s은 매수 밴드 상단 %+.1f%% 위 — %s%s 비중 축소·관망." % (
-                rating, fm(close), above_gap, why, pt(why, ("으로", "로")))
-        else:
-            p1 = "[투자의견: %s] %s은 %s%s 신규 진입보다 비중 축소·관망을 권고합니다." % (
-                rating, fm(close), why, pt(why, ("으로", "로")))
-    elif hold:
-        if band_txt and above_gap is not None:
-            p1 = "[투자의견: %s] %s은 매수 밴드 상단 %+.1f%% 위 — 방향·실적 확인 전까지 박스권 대응." % (
-                rating, fm(close), above_gap)
-        else:
-            p1 = "[투자의견: %s] %s은 방향·실적 확인 전까지 신규 진입 보류, 박스권 대응이 적절합니다." % (
-                rating, fm(close))
-    elif score >= 68:
-        if band_txt and below_band:
-            p1 = "[투자의견: %s] %s은 매수 밴드 하단 아래 — 반등 확인 후 분할 매수할 구간입니다." % (
-                rating, fm(close))
-        elif band_txt and above_gap is not None:
-            p1 = "[투자의견: %s] %s은 매수 밴드 상단 %+.1f%% 위 — 눌림 분할 매수가 유효합니다." % (
-                rating, fm(close), above_gap)
-        elif band_txt:
-            p1 = "[투자의견: %s] %s은 %s 안 — 분할 매수 구간입니다." % (rating, fm(close), band_txt)
-        else:
-            p1 = "[투자의견: %s] %s — 분할 매수로 접근할 구간입니다." % (rating, fm(close))
-    else:
-        if band_txt and above_gap is not None:
-            p1 = "[투자의견: %s] %s은 매수 밴드 상단 %+.1f%% 위 — 추격보다 눌림 분할 매수가 유리합니다." % (
-                rating, fm(close), above_gap)
-        elif band_txt:
-            p1 = "[투자의견: %s] %s은 %s 안 — 단기 트레이딩 대응 구간입니다." % (
-                rating, fm(close), band_txt)
-        else:
-            p1 = "[투자의견: %s] %s — 단기 트레이딩 관점의 분할 접근이 유효합니다." % (
-                rating, fm(close))
-
-    # 2문단: 핵심 포인트 + 리스크 (1~2줄) — 정량 팩트를 앞세운다
-    points = []
-    if flow_s >= 65:
-        points.append("외국인·기관 수급" if not us else "기관·시장 매수세")
-    elif flow_s >= 55:
-        points.append("양호한 수급" if not us else "매수세 유입")
-    if pos_bits:
-        points.append(pos_bits[0][:24] + ("…" if len(pos_bits[0]) > 24 else ""))
-    elif news_s >= 60:
-        points.append("우호적 뉴스·공시")
-    elif su_best_v >= 65:
-        points.append("%s 차트 자리" % su_best_k)
-
-    if reduce:
-        if flow_s <= 42:
-            risk_str = "수급 이탈이 이어져 반등은 축소 기회로 보는 편이 안전합니다."
-        elif rsi_v >= 70:
-            risk_str = "과열 차익 매물을 감안해 반등은 축소 기회로 봅니다."
-        else:
-            risk_str = "차트 흐름이 약해 반등은 축소 기회로 보는 편이 안전합니다."
-    elif hold:
-        if rsi_v >= 70:
-            risk_str = "단기 과열 차익 매물과 방향 확인이 함께 필요합니다."
-        elif neg_bits or news_s <= 40:
-            risk_str = "뉴스 경계 이슈로 방향 확인 전까지는 관망이 낫습니다."
-        else:
-            risk_str = "방향이 확인될 때까지 박스권 대응이 적절합니다."
-    elif qrisk:
-        risk_str = "다만 %s 부담과 단기 변동성은 유의하세요." % qrisk
-    elif rsi_v >= 70:
-        risk_str = "단기 과열에 따른 차익 매물에는 유의하세요."
-    elif neg_bits or news_s <= 40:
-        risk_str = "뉴스 경계 이슈로 인한 단기 변동성에는 유의하세요."
-    elif flow_s <= 42:
-        risk_str = "메이저 수급 부재로 반등까지 시간이 걸릴 수 있습니다."
-    elif apct >= 5.0:
-        risk_str = "일중 변동폭이 커 추격 진입은 주의해야 합니다."
-    else:
-        risk_str = "특이 악재는 없으나 거래량 동반 여부를 확인하세요."
-
-    # 정량 요약이 있으면 촉매는 짧을 때만 덧붙인다(문단 2줄 유지)
-    pts = ""
-    if points:
-        cand = points[0][:24]
-        if not qsum:
-            cand = " · ".join(points[:2])
-        if len(qsum) + len(cand) <= 34:
-            pts = cand
-    head = " · ".join(x for x in (qsum, pts) if x) or "뚜렷한 촉매를 기다리는 구간"
-    p2 = "[핵심 포인트 · 리스크] %s. %s" % (head, risk_str)
-
-    # 3문단: 단기 vs 중장기 판단 + 목표가·손절 (1~2줄) — 의견과 같은 방향으로
-    short_ok = (flow_s >= 60 or su_best_v >= 65 or (rw and ("1일" in rw or "1~3일" in rw)))
-    long_ok = (news_s >= 60 or ct > close * 1.08 or mtf_s >= 70 or mavg >= 60 or q_long or
-               any("증설" in x or "성장" in x or "다변화" in x or "확장" in x or "리포트" in x
-                   for x in pos_bits))
-
-    if reduce:
-        p3 = ("[단기·중장기 전략] 반등 시 비중 축소 — 스윙 %s(%+.1f%%)·중장기 %s(%+.1f%%)·손절 %s." % (
-            fm(short_val), short_pct, fm(mid_val), mid_pct, fm(stop)))
-    elif hold:
-        p3 = ("[단기·중장기 전략] 박스권 대응 — 상단 %s(%+.1f%%) 익절·%s 이탈 시 손절, "
-              "중장기 %s(%+.1f%%)%s 실적 확인 후." % (
-                  fm(short_val), short_pct, fm(stop), fm(mid_val), mid_pct,
-                  pt(fm(mid_val), ("은", "는"))))
-    else:
-        if short_ok and long_ok:
-            hv = "단기 스윙·중장기 보유 병행"
-        elif long_ok:
-            hv = "단기 등락보다 중장기 분할 보유 중심"
-        else:
-            hv = "단기 스윙 중심"
-        p3 = "[단기·중장기 전략] %s — 스윙 %s(%+.1f%%)·중장기 %s(%+.1f%%)·손절 %s." % (
-            hv, fm(short_val), short_pct, fm(mid_val), mid_pct, fm(stop))
-        if day and score >= 58:
-            p3 += " (단타 %s)" % fm(day["price"])
-    paras = [p1, p2, p3]
+    # 1~3문단: 실제 재무·공시·리포트·수급을 해석한 애널리스트 노트
+    paras = analyst_note_paras({
+        "us": us, "name": name, "industry": a.get("industry") or "",
+        "close": close, "score": score, "rating": rating, "fm": fm,
+        "code": a.get("code"), "trade_date": a.get("trade_date"),
+        "q": q, "news": news, "flow": flow,
+        "chart": chart, "analog": analog,
+        "mtf": mtf, "masters": masters, "rise": rise,
+        "buy_lo": buy_lo, "buy_hi": buy_hi, "stop": stop, "ct": ct,
+        "short_val": short_val, "short_pct": short_pct,
+        "mid_val": mid_val, "mid_pct": mid_pct,
+        "rsi": rsi_v, "day": day, "q_long": q_long,
+        "su_best_k": su_best_k, "su_best_v": su_best_v,
+    })
+    p1, p2, p3 = paras
     text = " ".join(paras)
     return {
         "comment": text,
