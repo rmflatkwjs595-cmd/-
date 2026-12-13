@@ -234,14 +234,29 @@ def _ensure_sectors(conn):
         if row and str(row["v"] if hasattr(row, "keys") else row[0]) == sectors.SECTOR_VER:
             _SECTORS_OK = True
             return
-        rows = conn.execute("SELECT code,name,industry_no,industry_name FROM stocks").fetchall()
+        for col in ("raw_industry_no TEXT", "raw_industry_name TEXT"):
+            try:
+                conn.execute("ALTER TABLE stocks ADD COLUMN %s" % col)
+            except sqlite3.Error:
+                pass
+        rows = conn.execute("SELECT code,name,industry_no,industry_name,"
+                            "COALESCE(raw_industry_no,'') raw_no,"
+                            "COALESCE(raw_industry_name,'') raw_nm FROM stocks").fetchall()
         for r in rows:
             code, nm = r["code"], r["name"] or ""
-            sec_no, sec_nm = sectors.resolve(r["industry_no"], code,
-                                             r["industry_name"] or "", nm)
-            if sec_no != (r["industry_no"] or "") or sec_nm != (r["industry_name"] or ""):
-                conn.execute("UPDATE stocks SET industry_no=?, industry_name=? WHERE code=?",
-                             (sec_no, sec_nm, code))
+            # 네이버 업종 원본(raw)이 있으면 그것으로 섹터를 다시 계산한다
+            base_no = sectors.raw_industry(code, r["raw_no"] or r["industry_no"] or "")
+            base_nm = r["raw_nm"] or r["industry_name"] or ""
+            sec_no, sec_nm = sectors.resolve(base_no, code, base_nm, nm)
+            if sec_no == base_no and not sec_nm:
+                sec_nm = r["industry_name"] or ""
+            raw_no = base_no if (base_no and not sectors.is_theme(base_no)) else ""
+            raw_nm = base_nm if raw_no else ""
+            if sec_no != (r["industry_no"] or "") or sec_nm != (r["industry_name"] or "") \
+                    or raw_no != (r["raw_no"] or ""):
+                conn.execute("UPDATE stocks SET industry_no=?, industry_name=?,"
+                             "raw_industry_no=?, raw_industry_name=? WHERE code=?",
+                             (sec_no, sec_nm, raw_no, raw_nm, code))
         conn.execute("DELETE FROM sector_members")
         conn.executemany(
             "INSERT OR REPLACE INTO sector_members(sector_no,sector_name,code) VALUES(?,?,?)",
@@ -362,6 +377,7 @@ def _sync_bundle_db_if_newer():
             tmp_dst = DB_PATH + ".bundle.tmp"
             shutil.copy2(bundle_db, tmp_dst)
             os.replace(tmp_dst, DB_PATH)
+            return
     except Exception:                                       # noqa: BLE001
         pass
 

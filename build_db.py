@@ -93,7 +93,8 @@ CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
 CREATE TABLE IF NOT EXISTS stocks (
     code TEXT PRIMARY KEY, name TEXT NOT NULL, market TEXT, price INTEGER,
     change_pct REAL, volume INTEGER, trading_value INTEGER, market_value INTEGER,
-    trade_date TEXT, industry_no TEXT, industry_name TEXT
+    trade_date TEXT, industry_no TEXT, industry_name TEXT,
+    raw_industry_no TEXT, raw_industry_name TEXT
 );
 CREATE TABLE IF NOT EXISTS bars (
     code TEXT NOT NULL, date TEXT NOT NULL,
@@ -189,7 +190,8 @@ def db():
     os.makedirs(DATA_DIR, exist_ok=True)
     conn = sqlite3.connect(DB_PATH, timeout=30)
     conn.executescript(SCHEMA)
-    for col in ("industry_no TEXT", "industry_name TEXT"):
+    for col in ("industry_no TEXT", "industry_name TEXT",
+                "raw_industry_no TEXT", "raw_industry_name TEXT"):
         try:
             conn.execute("ALTER TABLE stocks ADD COLUMN %s" % col)
         except sqlite3.Error:
@@ -821,16 +823,19 @@ def store(conn, res, market, groups=None):
     trade_date = bars[-1]["d"]
     ind_no = res.get("industry_no") or ""
     ind_name = ((groups or {}).get(ind_no) or {}).get("name") or ""
-    # 네이버 업종 → 실전 연관 섹터(에스피지는 전기제품이 아니라 '로봇')
-    ind_no, ind_name = sectors.resolve(ind_no, code, ind_name, item.get("name") or "")
+    # 네이버 업종 원본(raw)을 남기고, 화면·분석용으로는 실전 연관 섹터를 쓴다
+    # (에스피지는 원본 '전기제품' 283 → 화면 '로봇' T_ROBOT. 매핑이 바뀌어도 재계산 가능)
+    raw_no, raw_name = ind_no, ind_name
+    ind_no, ind_name = sectors.resolve(raw_no, code, raw_name, item.get("name") or "")
     cur.execute(
         "INSERT OR REPLACE INTO stocks(code,name,market,price,change_pct,volume,"
-        "trading_value,market_value,trade_date,industry_no,industry_name) "
-        "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        "trading_value,market_value,trade_date,industry_no,industry_name,"
+        "raw_industry_no,raw_industry_name) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (code, item["name"], item["market"], int(bars[-1]["c"]),
          analyst.to_float(item.get("change_pct"), 0.0), int(bars[-1]["v"]),
          int(item.get("trading_value") or 0), int(item.get("market_value") or 0), trade_date,
-         ind_no, ind_name))
+         ind_no, ind_name, raw_no, raw_name))
     if ind_no:
         cur.execute("INSERT OR REPLACE INTO sector_members(sector_no,sector_name,code) "
                     "VALUES(?,?,?)", (ind_no, ind_name, code))
@@ -949,16 +954,21 @@ def rebuild(conn):
                 for r in cur.execute(
                     "SELECT date,open,high,low,close,volume FROM bars WHERE code=? "
                     "ORDER BY date", (code,)).fetchall()]
-        row = cur.execute("SELECT name,market,industry_no,industry_name FROM stocks "
-                          "WHERE code=?", (code,)).fetchone()
+        row = cur.execute("SELECT name,market,industry_no,industry_name,"
+                          "COALESCE(raw_industry_no,''), COALESCE(raw_industry_name,'') "
+                          "FROM stocks WHERE code=?", (code,)).fetchone()
         if not row or len(bars) < 30:
             continue
         weekly = _tf_bars(cur, code, "W")
         monthly = _tf_bars(cur, code, "M")
-        sec_no, sec_nm = sectors.resolve(row[2] or "", code, row[3] or "", row[0] or "")
-        if (row[2] or "") != sec_no or (row[3] or "") != sec_nm:
-            cur.execute("UPDATE stocks SET industry_no=?, industry_name=? WHERE code=?",
-                        (sec_no, sec_nm, code))
+        # 원본 네이버 업종(raw)이 있으면 그것으로 섹터를 다시 계산한다
+        base_no = row[4] or row[2] or ""
+        base_nm = row[5] or row[3] or ""
+        sec_no, sec_nm = sectors.resolve(base_no, code, base_nm, row[0] or "")
+        if (row[2] or "") != sec_no or (row[3] or "") != sec_nm or (row[4] or "") != base_no:
+            cur.execute("UPDATE stocks SET industry_no=?, industry_name=?,"
+                        "raw_industry_no=?, raw_industry_name=? WHERE code=?",
+                        (sec_no, sec_nm, base_no, base_nm, code))
         item = {"code": code, "name": row[0], "market": row[1],
                 "industry_no": sec_no, "industry_name": sec_nm}
         mrow = cur.execute("SELECT json FROM metrics WHERE code=?", (code,)).fetchone()
