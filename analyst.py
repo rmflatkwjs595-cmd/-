@@ -2640,6 +2640,46 @@ def compute_targets_and_note(a):
     news_s = numv(news.get("score"), 50.0)
     flow_txt = (flow.get("verdict") or "").strip()
     news_txt = (news.get("words") or "").strip()
+    hit_pos = [str(x).strip() for x in (news.get("hit_pos") or []) if str(x).strip()]
+    hit_neg = [str(x).strip() for x in (news.get("hit_neg") or []) if str(x).strip()]
+
+    def _clean_t(s, lim=32):
+        s = " ".join(str(s or "").split())
+        if len(s) > lim:
+            s = s[:lim - 1].rstrip() + "…"
+        return s
+
+    pos_bits = []
+    for d in (news.get("disclosures") or [])[:4]:
+        t = str(d.get("title") or "")
+        if any(k in t for k in ("공급계약", "단일판매", "수주", "소각", "자사주", "배당", "증설", "합병", "특허", "승인", "흑자", "실적", "매출")):
+            t2 = t.replace("(주)", "").replace(name, "").strip(" ·ㆍ")
+            pos_bits.append("'" + _clean_t(t2 or t, 26) + "' 공시")
+            break
+    for r in (news.get("research") or [])[:3]:
+        t = str(r.get("title") or "").strip()
+        if t:
+            pos_bits.append("증권가 '" + _clean_t(t, 28) + "'")
+            break
+    if not pos_bits and hit_pos:
+        for it in (news.get("items") or [])[:6]:
+            t = str(it.get("title") or "").strip()
+            if t and any(k.lower() in t.lower() for k in hit_pos):
+                pos_bits.append("'" + _clean_t(t, 30) + "' 이슈")
+                break
+    if hit_pos and len(pos_bits) < 2:
+        pos_bits.append("'%s' 모멘텀" % ", ".join(hit_pos[:2]))
+
+    neg_bits = []
+    if hit_neg:
+        for it in (news.get("items") or [])[:6]:
+            t = str(it.get("title") or "").strip()
+            if t and any(k.lower() in t.lower() for k in hit_neg):
+                neg_bits.append("'" + _clean_t(t, 28) + "'")
+                break
+        if not neg_bits:
+            neg_bits.append("'%s' 이슈" % ", ".join(hit_neg[:2]))
+
     su_sc = (a.get("setups") or {}).get("scores") or {}
     su_best_k, su_best_v = max(
         (("바닥 반등", numv(su_sc.get("bounce"))),
@@ -2672,8 +2712,10 @@ def compute_targets_and_note(a):
         pros.append("외국인·기관 수급이 든든하게 받쳐 주고 있고" if not us else "매수세가 탄탄하게 유입되고 있고")
     elif flow_s >= 55:
         pros.append("수급 흐름이 나쁘지 않고" if not us else "매수 흐름이 양호하고")
-    if news_s >= 60:
-        pros.append("뉴스·공시 분위기도 긍정적이라 재료 모멘텀이 살아 있습니다")
+    if pos_bits:
+        pros.append("재료 면에서도 %s 흐름이 살아 있습니다" % " · ".join(pos_bits[:2]))
+    elif news_s >= 60:
+        pros.append("뉴스·공시 분위기가 우호적이라 모멘텀이 살아 있습니다")
     elif su_best_v >= 65:
         pros.append("자리 자체가 %s 패턴이라 위쪽 시도가 나올 여지가 있어요" % su_best_k)
     elif cons_txt:
@@ -2685,8 +2727,9 @@ def compute_targets_and_note(a):
     risks = []
     if rsi_v >= 70:
         risks.append("다만 단기 과열 구간이라 한 번 숨 고르기가 나올 수 있는 점은 꼭 감안해야 해요.")
-    elif "악재" in news_txt or "우려" in news_txt or news_s <= 40:
-        risks.append("다만 최근 뉴스 쪽에 경계할 만한 이슈가 섞여 있어 단기 흔들림은 열어두고 보시는 게 안전합니다.")
+    elif neg_bits or news_s <= 40:
+        why_neg = ("(%s)" % neg_bits[0]) if neg_bits else ""
+        risks.append("다만 최근 뉴스 쪽에 경계할 만한 이슈%s가 섞여 있어 단기 흔들림은 열어두고 보시는 게 안전합니다." % why_neg)
     elif flow_s <= 42:
         risks.append("다만 큰손 수급이 아직 강하게 붙지 않아 혼자 힘으로 치고 나가기엔 시간이 좀 필요해 보입니다.")
     elif apct >= 5.0:
@@ -2701,8 +2744,36 @@ def compute_targets_and_note(a):
 
     p3 = "정리하면 지금은 '%s' 의견이고, 스윙은 %s(%+.1f%%), 중장기는 %s(%+.1f%%)까지 보고 대응하시는 게 깔끔합니다." % (
         stance, fm(short_val), short_pct, fm(mid_val), mid_pct)
+
+    # 단기 vs 중장기 보유 판단
+    short_reasons = []
+    if flow_s >= 60:
+        short_reasons.append("수급이 들어와 있고" if not us else "단기 매수세가 살아 있고")
+    if su_best_v >= 65:
+        short_reasons.append("%s 자리라 반등 탄력을 노리기 좋아" % su_best_k)
+    if rw and "1일" in rw or "1~3일" in rw:
+        short_reasons.append("단기 시세가 붙을 타이밍이라")
+
+    long_reasons = []
+    if news_s >= 60 or any("증설" in x or "성장" in x or "다변화" in x or "확장" in x or "리포트" in x for x in pos_bits):
+        long_reasons.append("증설·실적·성장 모멘텀이 뒷받침되고")
+    if ct > close * 1.08:
+        long_reasons.append("증권가 목표가(%s, %+.0f%%) 여력도 남아 있어" % (fm(ct), (ct / close - 1) * 100.0))
+    if mtf_s >= 70 or mavg >= 60:
+        long_reasons.append("큰 추세와 펀더멘털 점수가 탄탄해서")
+
+    if short_reasons and long_reasons:
+        p3 += " 단기적으로는 %s 짧게 수익을 노려볼 만하고, 중장기로는 %s 길게 끌고 갈 명분도 충분한 회사예요." % (
+            " ".join(short_reasons[:2]), " ".join(long_reasons[:2]))
+    elif short_reasons:
+        p3 += " 이 회사는 중장기 확신보다는 %s 스윙으로 짧게 치고 빠지는 쪽이 더 잘 맞습니다." % " ".join(short_reasons[:2])
+    elif long_reasons:
+        p3 += " 이 회사는 단기 급등 노림수보다는 %s 중장기로 호흡을 길게 잡고 모아 가는 쪽에 무게를 둡니다." % " ".join(long_reasons[:2])
+    else:
+        p3 += " 지금은 단기·중장기 모두 확실한 신호가 나오기 전이라 무리한 비중 확대보다 관망이 나은 구간이에요."
+
     if day:
-        p3 += " 당일 단타는 %s(%+.1f%%) 목표에 %s 이탈 시 정리로 짧게 끊어 가시고, 스윙은 %s 이탈 시 정리하는 기준만 꼭 지켜 주세요." % (
+        p3 += " 당일 단타는 %s(%+.1f%%) 목표에 %s 이탈 시 정리로 끊어 가시고, 스윙은 %s 이탈 시 손절 기준만 꼭 지켜 주세요." % (
             fm(day["price"]), day["pct"], fm(day["stop"]), fm(stop))
     else:
         p3 += " %s 이탈 시 손절하고 목표가 부근에서는 분할로 챙기는 규칙을 함께 두세요." % fm(stop)
