@@ -205,7 +205,7 @@
         background:var(--card); box-shadow:var(--shadow); margin:0 0 12px; overflow:hidden}
   .card .rail{display:none}
   .card .tap{display:block; width:100%; text-align:left; padding:16px 16px 14px}
-  .c-top{display:flex; align-items:flex-start; gap:10px; padding-right:30px}
+  .c-top{display:flex; align-items:flex-start; gap:10px; padding-left:28px}
   .c-nm{min-width:0; flex:1 1 auto}
   .c-nm .n{font-size:18px; font-weight:800; letter-spacing:-.035em; line-height:1.25;
            overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
@@ -272,7 +272,7 @@
               color:var(--accent2); font-size:12px; font-weight:500; line-height:1.5;
               display:-webkit-box; -webkit-line-clamp:1; -webkit-box-orient:vertical;
               overflow:hidden; word-break:keep-all; overflow-wrap:anywhere}
-  .star{position:absolute; right:12px; top:12px; width:30px; height:30px; display:flex;
+  .star{position:absolute; left:10px; top:14px; width:30px; height:30px; display:flex;
         align-items:center; justify-content:center; color:var(--dim); z-index:2}
   .star.on{color:#ffb020}
   .star svg{width:19px; height:19px}
@@ -1483,7 +1483,7 @@
   function watchCards(){
     var items=wlAll();
     if(!items.length){
-      return '<div class="empty-box">아직 담은 종목이 없습니다.<br>카드 오른쪽 별(☆)을 눌러 담아 두면 여기 모입니다.</div>';
+      return '<div class="empty-box">아직 담은 종목이 없습니다.<br>카드 왼쪽 별(☆)을 눌러 담아 두면 여기 모입니다.</div>';
     }
     return items.map(function(w){
       var c={code:w.code,name:w.name,market:w.market,price:w.price,chg:w.chg,score:w.score||0,
