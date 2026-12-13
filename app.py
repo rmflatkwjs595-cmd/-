@@ -1005,6 +1005,14 @@ def _auto_refresh_worker(reason, started):
     # 다른 프로세스가 이미 갱신 중이면 임시 폴더도 상태 파일도 건드리지 않는다
     lock_fp = _take_refresh_lock()
     if lock_fp is None:
+        # 다른 프로세스가 잡고 있으면 이번 시도는 비운다 — running 표시를 남기면
+        # 다음 판단이 '진행 중'으로 오해하고 갱신을 미룬다.
+        state = _refresh_state()
+        state["running"] = False
+        state.pop("child_pid", None)
+        state["last_end"] = _refresh_stamp_text(datetime.datetime.now(KST))
+        state["last_error"] = "이미 다른 갱신이 진행 중(build.lock)"
+        _save_refresh_state(state)
         return
     try:
         # 1) 지금 DB를 임시 폴더로 복사(추천 이력·MLP 가중치·패턴 풀을 그대로 이어 간다)
