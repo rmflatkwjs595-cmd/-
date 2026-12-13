@@ -2698,95 +2698,66 @@ def compute_targets_and_note(a):
     else:
         rating = "비중축소(매도 우위)"
 
-    # 1문단: 투자의견 + 현재 주가 위치 및 타이밍 판단
+    # 1문단: 투자의견 + 현재 주가 위치 핵심 1줄
     if buy_lo and buy_hi and buy_lo <= close <= buy_hi:
-        pos_view = "현재 주가(%s)는 적정 매수 밴드(%s~%s) 내에 진입해 있어 밸류에이션·가격 부담이 제한적인 구간입니다." % (
-            fm(close), fm(buy_lo), fm(buy_hi))
+        pos_view = "%s은 적정 매수 밴드(%s~%s) 내 진입 구간입니다." % (fm(close), fm(buy_lo), fm(buy_hi))
     elif buy_hi and close > buy_hi:
-        gap = (close / buy_hi - 1) * 100.0
-        pos_view = "현재 주가(%s)는 권장 매수 밴드(%s~%s) 상단을 %.1f%% 상회하고 있어 추격 매수보다 조정 시 분할 접근이 유효합니다." % (
-            fm(close), fm(buy_lo), fm(buy_hi), gap)
+        pos_view = "%s은 매수 밴드(%s~%s) 상단 위라 눌림 시 분할 접근이 유효합니다." % (fm(close), fm(buy_lo), fm(buy_hi))
     elif buy_lo and close < buy_lo:
-        pos_view = "현재 주가(%s)는 기준 매수 밴드 하단을 이탈한 상태로, 바닥 지지력 및 추세 전환 확인 이후 진입을 권고합니다." % fm(close)
+        pos_view = "%s은 매수 밴드 하단 이탈 상태로 반등 확인 후 진입을 권고합니다." % fm(close)
     else:
-        pos_view = "현재 %s 기준에서 단기 수급 및 가격 균형을 점검하는 구간입니다." % fm(close)
+        pos_view = "%s 기준 수급 균형을 점검하는 구간입니다." % fm(close)
 
     p1 = "[투자의견: %s] %s" % (rating, pos_view)
     if rw and "관망" not in rw and "조정" not in rw:
-        p1 += " 단기 모멘텀 및 수급 흐름을 감안할 때 '%s' 시나리오가 유력한 것으로 판단됩니다." % rw
-    else:
-        p1 += " 현재 시점에서는 방향성 확인 전까지 보수적 관망 스탠스를 유지합니다."
+        p1 += " '%s' 흐름이 유력합니다." % rw
 
-    # 2문단: 핵심 투자 포인트 & 리스크 요인
+    # 2문단: 핵심 포인트 + 리스크 요약 (1~2줄)
     points = []
     if flow_s >= 65:
-        points.append("외국인·기관의 동반 순매수 유입으로 하방 경직성이 확보되어 있으며" if not us else "기관·시장 매수세 유입으로 하방 경직성이 확보되어 있으며")
+        points.append("외국인·기관 수급" if not us else "기관·시장 매수세")
     elif flow_s >= 55:
-        points.append("양호한 수급 유입이 주가 지지 기반 역할을 하고 있으며" if not us else "매수세 유입이 주가 지지 기반 역할을 하고 있으며")
+        points.append("양호한 수급" if not us else "매수세 유입")
     if pos_bits:
-        points.append("재료 측면에서도 %s 등 실질적인 모멘텀이 확인됩니다" % " · ".join(pos_bits[:2]))
+        points.append(" · ".join(pos_bits[:2]))
     elif news_s >= 60:
-        points.append("우호적인 뉴스·공시 흐름이 실적 및 업황 기대감을 뒷받침하고 있습니다")
+        points.append("우호적 뉴스·공시")
     elif su_best_v >= 65:
-        points.append("기술적으로 %s 구간에 위치해 단기 반등 탄력이 기대되는 자리입니다" % su_best_k)
-    elif cons_txt:
-        points.append(cons_txt)
-
-    if not points:
-        points.append("기존 추세는 유지되고 있으나 주가를 강하게 견인할 신규 촉매 확인이 필요한 상태입니다")
+        points.append("%s 차트 자리" % su_best_k)
 
     if rsi_v >= 70:
-        risk_str = "리스크 요인으로는 단기 과열 구간 진입에 따른 차익 실현 매물 출회 가능성이 꼽힙니다."
+        risk_str = "단기 과열에 따른 차익 매물에는 유의하세요."
     elif neg_bits or news_s <= 40:
         why_neg = ("(%s)" % neg_bits[0]) if neg_bits else ""
-        risk_str = "리스크 요인으로는 최근 뉴스에 반영된 경계 이슈%s에 따른 단기 변동성 확대 가능성에 유의해야 합니다." % why_neg
+        risk_str = "뉴스 경계 이슈%s로 인한 단기 변동성에는 유의하세요." % why_neg
     elif flow_s <= 42:
-        risk_str = "리스크 요인으로는 메이저 수급 부재로 인해 추세적 상승 전환까지 시간이 소요될 수 있다는 점입니다."
+        risk_str = "메이저 수급 부재로 반등까지 시간이 걸릴 수 있습니다."
     elif apct >= 5.0:
-        risk_str = "리스크 요인으로는 일중 높은 변동폭에 따른 단기 급등락 위험이 있어 추격 진입은 지양해야 합니다."
+        risk_str = "일중 변동폭이 커 추격 진입은 주의해야 합니다."
     else:
-        risk_str = "특이 악재는 제한적이나 추세 지속을 위해 거래량 동반 여부를 지속 점검할 필요가 있습니다."
+        risk_str = "특이 악재는 없으나 거래량 동반 여부를 확인하세요."
 
-    p2 = "[투자 포인트 및 리스크] " + (
-        " ".join(points) if points[-1].endswith((".", "다")) else ", ".join(points) + ".")
-    if not p2.endswith("."):
-        p2 += "."
-    p2 += " " + risk_str
+    core_pt = (", ".join(points) + "가 뒷받침되나, ") if points else "뚜렷한 촉매 대기 구간이며, "
+    p2 = "[핵심 포인트 · 리스크] %s%s" % (core_pt, risk_str)
 
-    # 3문단: 단기 vs 중장기 보유 판단 및 목표가·손절 전략
-    short_reasons = []
-    if flow_s >= 60:
-        short_reasons.append("수급 유입과" if not us else "단기 매수세와")
-    if su_best_v >= 65:
-        short_reasons.append("%s 패턴 기반 반등 탄력이 유효해" % su_best_k)
-    if rw and ("1일" in rw or "1~3일" in rw):
-        short_reasons.append("단기 시세 분출 가능성이 높아")
+    # 3문단: 단기 vs 중장기 보유 판단 + 목표가·손절 요약 (1~2줄)
+    short_ok = (flow_s >= 60 or su_best_v >= 65 or (rw and ("1일" in rw or "1~3일" in rw)))
+    long_ok = (news_s >= 60 or ct > close * 1.08 or mtf_s >= 70 or mavg >= 60 or
+               any("증설" in x or "성장" in x or "다변화" in x or "확장" in x or "리포트" in x for x in pos_bits))
 
-    long_reasons = []
-    if news_s >= 60 or any("증설" in x or "성장" in x or "다변화" in x or "확장" in x or "리포트" in x for x in pos_bits):
-        long_reasons.append("실적·증설·성장 모멘텀이 견조하고")
-    if ct > close * 1.08:
-        long_reasons.append("컨센서스 목표가(%s, %+.0f%%) 대비 상승 여력이 충분해" % (fm(ct), (ct / close - 1) * 100.0))
-    if mtf_s >= 70 or mavg >= 60:
-        long_reasons.append("중장기 추세와 펀더멘털 안정성이 우수해")
-
-    if short_reasons and long_reasons:
-        horizon_view = "단기적으로는 %s 트레이딩 접근이 유효하며, 중장기적으로도 %s 보유 관점 유지가 가능합니다." % (
-            " ".join(short_reasons[:2]), " ".join(long_reasons[:2]))
-    elif short_reasons:
-        horizon_view = "중장기 보유보다는 %s 단기 스윙 중심의 트레이딩 전략이 적합합니다." % " ".join(short_reasons[:2])
-    elif long_reasons:
-        horizon_view = "단기 등락에 일희일비하기보다 %s 중장기 분할 매집 관점으로 접근할 것을 권고합니다." % " ".join(long_reasons[:2])
+    if short_ok and long_ok:
+        hv = "단기 수급 트레이딩과 중장기(실적·컨센서스 여력) 보유가 모두 유효합니다."
+    elif short_ok:
+        hv = "중장기보다 수급·타점 기반 단기 스윙이 적합한 종목입니다."
+    elif long_ok:
+        hv = "단기 등락보다 실적·성장성 기반 중장기 분할 보유에 무게를 둡니다."
     else:
-        horizon_view = "단기·중장기 모두 뚜렷한 방향성 시그널이 부족하므로 신규 진입보다는 관망 전략을 제시합니다."
+        hv = "확실한 시그널 전까지는 관망 대응을 권고합니다."
 
-    p3 = "[목표가 및 대응 전략] 스윙(1~4주) 목표가 %s(%+.1f%%), 중장기(3~6개월) 목표가 %s(%+.1f%%)를 제시합니다. %s" % (
-        fm(short_val), short_pct, fm(mid_val), mid_pct, horizon_view)
+    p3 = "[단기·중장기 전략] %s 스윙 %s(%+.1f%%) · 중장기 %s(%+.1f%%) · 손절 %s 기준입니다." % (
+        hv, fm(short_val), short_pct, fm(mid_val), mid_pct, fm(stop))
     if day:
-        p3 += " 장중 단타는 %s(%+.1f%%) 목표·%s 이탈 손절, 스윙은 %s 이탈 시 비중 축소 원칙을 준수하시기 바랍니다." % (
-            fm(day["price"]), day["pct"], fm(day["stop"]), fm(stop))
-    else:
-        p3 += " 손절선 %s 이탈 시 리스크 관리에 나서고, 목표가 도달 시 분할 익절 대응을 권고합니다." % fm(stop)
+        p3 += " (단타 %s / 손절 %s)" % (fm(day["price"]), fm(day["stop"]))
 
     paras = [p1, p2, p3]
     text = " ".join(paras)
