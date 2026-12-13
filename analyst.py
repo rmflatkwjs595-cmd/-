@@ -2634,48 +2634,78 @@ def compute_targets_and_note(a):
     # ---------------------------------------------- ⚡ 당일 단타 목표가 (당일)
     day = compute_day_target(a)
 
-    # ---------------------------------------------- ANALYST NOTE 문단
-    b = masters.get("buffett") or {}
-    l = masters.get("lynch") or {}
-    o = masters.get("oneil") or {}
-    best = max((("버핏", numv(b.get("score"))), ("린치", numv(l.get("score"))),
-                ("오닐", numv(o.get("score")))), key=lambda x: x[1])
-    wave_label = wave.get("label") or "추세 판단"
-    p1 = "%s 현재 %s, %s 구간입니다. 일·주·월·년봉 정합성 %d점(%s), 차트 %d점(%s)입니다." % (
-        josa(name, "은는"), fm(close), wave_label,
-        int(round(mtf_s)), mtf.get("grade") or "-",
-        int(round(numv(chart.get("score")))), chart.get("grade") or "-")
-    verdict = (chart.get("verdict") or "").strip()
-    if verdict:
-        p1 += " " + (verdict if verdict[-1] in ".!?" else verdict + ".")
-    p1 += (" 대가 기법은 버핏 %d · 린치 %d · 오닐 %d점이고, 가장 강한 축은 %s %d점입니다."
-           % (int(round(numv(b.get("score")))), int(round(numv(l.get("score")))),
-              int(round(numv(o.get("score")))), best[0], int(round(best[1]))))
+    # ---------------------------------------------- 제리 생각 요약 리포트
+    rsi_v = numv((sig.get("rsi") or {}).get("value"), 50.0)
+    flow_s = numv(flow.get("score"), 50.0)
+    news_s = numv(news.get("score"), 50.0)
     flow_txt = (flow.get("verdict") or "").strip()
     news_txt = (news.get("words") or "").strip()
-    if flow_txt:
-        p1 += " 수급은 " + (flow_txt if flow_txt[-1] in ".!?" else flow_txt + "입니다.")
-    if news_txt:
-        p1 += " 뉴스·공시는 " + (news_txt if news_txt[-1] in ".!?" else news_txt + "입니다.")
+    su_sc = (a.get("setups") or {}).get("scores") or {}
+    su_best_k, su_best_v = max(
+        (("바닥 반등", numv(su_sc.get("bounce"))),
+         ("상승 직전", numv(su_sc.get("pre_rally"))),
+         ("돌파 시도", numv(su_sc.get("breakout"))),
+         ("눌림목", numv(su_sc.get("pullback")))),
+        key=lambda x: x[1],
+    )
+    rw = (rise or {}).get("rise_window") or ""
 
-    p2 = "이를 종합해 스윙(1~4주) 목표가는 %s(현재가 %+.1f%%)%s 봅니다 — %s." % (
-        fm(short_val), short_pct, pt(fm(short_val) + ")", ("으로", "로")), " · ".join(basis_short[:3]))
-    p2 += " 중장기(3~6개월) 목표가는 %s(현재가 %+.1f%%)입니다 — %s." % (
-        fm(mid_val), mid_pct, " · ".join(basis_mid[:3]))
+    if buy_lo and buy_hi and buy_lo <= close <= buy_hi:
+        p1 = "지금 가격(%s)은 제가 잡아 둔 매수 구간(%s~%s) 안에 딱 들어와 있어서, 분할로 담아 보기 부담이 적은 자리예요." % (
+            fm(close), fm(buy_lo), fm(buy_hi))
+    elif buy_hi and close > buy_hi:
+        gap = (close / buy_hi - 1) * 100.0
+        p1 = "지금 가격(%s)은 매수 구간(%s~%s)보다 %.1f%% 위에 떠 있어서, 추격 매수보다는 눌림을 기다리는 편이 훨씬 유리해 보여요." % (
+            fm(close), fm(buy_lo), fm(buy_hi), gap)
+    elif buy_lo and close < buy_lo:
+        p1 = "지금 가격(%s)은 기준 매수 구간 아래로 내려와 있어, 성급히 잡기보다 바닥 지지와 반등 신호 확인이 먼저 필요한 구간입니다." % fm(close)
+    else:
+        p1 = "현재 %s 기준에서 단기 흐름과 수급 균형을 살펴보고 있는 자리입니다." % fm(close)
+
+    if rw and "관망" not in rw and "조정" not in rw:
+        p1 += " 전체 흐름상 %s 쪽에 무게를 두고 보고 있어요." % rw
+    else:
+        p1 += " 아직은 방향이 확실히 꺾여 올라오는 자리가 아니라 서두르지 않고 지켜보는 쪽입니다."
+
+    pros = []
+    if flow_s >= 65:
+        pros.append("외국인·기관 수급이 든든하게 받쳐 주고 있고" if not us else "매수세가 탄탄하게 유입되고 있고")
+    elif flow_s >= 55:
+        pros.append("수급 흐름이 나쁘지 않고" if not us else "매수 흐름이 양호하고")
+    if news_s >= 60:
+        pros.append("뉴스·공시 분위기도 긍정적이라 재료 모멘텀이 살아 있습니다")
+    elif su_best_v >= 65:
+        pros.append("자리 자체가 %s 패턴이라 위쪽 시도가 나올 여지가 있어요" % su_best_k)
+    elif cons_txt:
+        pros.append(cons_txt)
+
+    if not pros:
+        pros.append("큰 추세가 무너지진 않았지만 뚜렷한 촉매가 붙는지는 조금 더 봐야 하는 상태예요")
+
+    risks = []
+    if rsi_v >= 70:
+        risks.append("다만 단기 과열 구간이라 한 번 숨 고르기가 나올 수 있는 점은 꼭 감안해야 해요.")
+    elif "악재" in news_txt or "우려" in news_txt or news_s <= 40:
+        risks.append("다만 최근 뉴스 쪽에 경계할 만한 이슈가 섞여 있어 단기 흔들림은 열어두고 보시는 게 안전합니다.")
+    elif flow_s <= 42:
+        risks.append("다만 큰손 수급이 아직 강하게 붙지 않아 혼자 힘으로 치고 나가기엔 시간이 좀 필요해 보입니다.")
+    elif apct >= 5.0:
+        risks.append("다만 일중 변동폭이 꽤 큰 편이라 추격 진입 시 흔들릴 위험은 주의하셔야 합니다.")
+    else:
+        risks.append("당장 눈에 띄는 큰 악재는 없지만 장중 거래량이 실리는지는 확인하면서 따라가는 편이 좋습니다.")
+
+    p2 = (" ".join(pros) if pros[-1].endswith((".", "요", "다")) else ", ".join(pros) + ".")
+    if not p2.endswith("."):
+        p2 += "."
+    p2 += " " + risks[0]
+
+    p3 = "정리하면 지금은 '%s' 의견이고, 스윙은 %s(%+.1f%%), 중장기는 %s(%+.1f%%)까지 보고 대응하시는 게 깔끔합니다." % (
+        stance, fm(short_val), short_pct, fm(mid_val), mid_pct)
     if day:
-        p2 += (" 당일 단타(장중)는 %s(현재가 %+.1f%%) 목표에 손절 %s(%+.1f%%)로 짧게 가져가고, "
-               "목표·손절에 닿으면 장 마감을 기다리지 않고 정리합니다."
-               % (fm(day["price"]), day["pct"], fm(day["stop"]), day["stop_pct"]))
-    if cons_txt:
-        p2 += " " + cons_txt
-        if not cons_txt.endswith("."):
-            p2 += "."
-    if an_txt:
-        p2 += " " + an_txt + "."
-
-    p3 = "매수 구간 %s~%s, 손절 %s 기준 손익비 %.2f로 지금은 '%s' 의견입니다." % (
-        fm(buy_lo), fm(buy_hi), fm(stop), rr, stance)
-    p3 += " 스윙 목표가에 닿으면 분할로 이익을 챙기고, 손절가를 이탈하면 정리하는 규칙을 함께 두세요."
+        p3 += " 당일 단타는 %s(%+.1f%%) 목표에 %s 이탈 시 정리로 짧게 끊어 가시고, 스윙은 %s 이탈 시 정리하는 기준만 꼭 지켜 주세요." % (
+            fm(day["price"]), day["pct"], fm(day["stop"]), fm(stop))
+    else:
+        p3 += " %s 이탈 시 손절하고 목표가 부근에서는 분할로 챙기는 규칙을 함께 두세요." % fm(stop)
 
     paras = [p1, p2, p3]
     text = " ".join(paras)
