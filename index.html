@@ -1289,6 +1289,8 @@
   function applyTheme(t){
     var r=document.documentElement;
     if(t==="dark") r.setAttribute("data-theme","dark"); else r.removeAttribute("data-theme");
+    var mt=document.querySelector('meta[name="theme-color"]');
+    if(mt) mt.setAttribute("content",(t==="dark")?"#0b0f17":"#f4f6f9");
     var b=$("themebtn");
     if(b){
       b.innerHTML=(t==="dark")?SUN:MOON;
@@ -1296,12 +1298,14 @@
     }
     try{ if(state.series&&state.sc) paint(); }catch(e){}
   }
-  var THEME=sget("analyst:theme")||"light";
+  function pget(k){ try{ return (WS?WS.getItem(k):null)||sget(k); }catch(e){ return sget(k); } }
+  function pset(k,v){ try{ if(WS) WS.setItem(k,v); }catch(e){} sset(k,v); }
+  var THEME=pget("analyst:theme")||"light";
   applyTheme(THEME);
   var themeBtn=$("themebtn");
   if(themeBtn) themeBtn.addEventListener("click",function(){
     THEME=(THEME==="dark")?"light":"dark";
-    sset("analyst:theme",THEME);
+    pset("analyst:theme",THEME);
     applyTheme(THEME);
   });
 
