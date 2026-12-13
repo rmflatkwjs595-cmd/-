@@ -347,7 +347,7 @@
   .tk-counts b{display:block; font-size:17px; font-weight:800; letter-spacing:-.04em;
                line-height:1.2; font-variant-numeric:tabular-nums}
   .tk-counts span{display:block; font-size:10.5px; color:var(--muted); white-space:nowrap;
-                  overflow:hidden; text-overflow:ellipsis; margin-top:1px}
+                  overflow:hidden; text-overflow:ellipsis; margin-bottom:2px}
   .tk-bar{display:flex; height:6px; background:var(--sunk); margin:0 16px 12px;
           border-radius:4px; overflow:hidden}
   .tk-bar i{display:block; height:100%}
@@ -1768,12 +1768,12 @@
     var seg=function(n,c){ return n? '<i class="'+c+'" style="width:'+(n/total*100).toFixed(1)+'%"></i>' : ""; };
     var html=head+
       '<div class="tk-kpi">'+
-        '<div class="big"><b>'+win+'</b><span class="k">적중률</span></div>'+
+        '<div class="big"><span class="k">적중률</span><b>'+win+'</b></div>'+
         '<div class="tk-counts">'+
-          '<div><b class="up">'+hit+'</b><span>적중</span></div>'+
-          '<div><b class="down">'+stop+'</b><span>손절</span></div>'+
-          '<div><b>'+exp+'</b><span>만료</span></div>'+
-          '<div><b>'+wait+'</b><span>진행중</span></div>'+
+          '<div><span>적중</span><b class="up">'+hit+'</b></div>'+
+          '<div><span>손절</span><b class="down">'+stop+'</b></div>'+
+          '<div><span>만료</span><b>'+exp+'</b></div>'+
+          '<div><span>진행중</span><b>'+wait+'</b></div>'+
         '</div>'+
       '</div>'+
       '<div class="tk-bar">'+seg(hit,"hit")+seg(stop,"stop")+seg(exp,"exp")+seg(wait,"wait")+'</div>'+
