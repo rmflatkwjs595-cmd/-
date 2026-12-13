@@ -841,6 +841,27 @@ def _in_refresh_window(now):
                for days, start, end in AUTO_REFRESH_WINDOWS)
 
 
+def _refresh_alive(state):
+    """갱신용 자식 프로세스가 실제로 살아 있는가.
+
+    컨테이너가 다시 뜨면 자식만 사라지고 상태 파일에는 running이 남는다 — 그대로 두면
+    다음 갱신이 한 시간 가까이 막히므로, 마지막 시도가 8분을 넘고 자식도 없으면 멈춘 것으로 본다.
+    """
+    pid = state.get("child_pid")
+    if pid:
+        try:
+            if _pid_alive(pid):
+                return True
+        except Exception:                                   # noqa: BLE001
+            pass
+    try:
+        last_try = _refresh_stamp(state.get("last_try"))
+    except Exception:                                       # noqa: BLE001
+        last_try = None
+    return bool(last_try and datetime.datetime.now(KST) - last_try
+                < datetime.timedelta(minutes=8))
+
+
 def _pid_alive(pid):
     try:
         os.kill(int(pid), 0)
@@ -852,10 +873,7 @@ def _pid_alive(pid):
 def _auto_refresh_due(conn, now, state):
     """지금 갱신해도 되는가 — 가벼운 확인만 한다(네트워크·빌드 없음)."""
     last_try = _refresh_stamp(state.get("last_try"))
-    if state.get("running") and state.get("child_pid") and _pid_alive(state["child_pid"]):
-        return "running"
-    if state.get("running") and last_try and \
-            now - last_try < datetime.timedelta(minutes=REFRESH_TIMEOUT // 60 + 10):
+    if state.get("running") and _refresh_alive(state):
         return "running"
     if _model_outdated(conn):
         return "model"            # 4구간 예측 등 새 모델 코드로 올라왔는데 DB 모델이 구버전
