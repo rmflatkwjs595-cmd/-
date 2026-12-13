@@ -549,6 +549,34 @@
             font-weight:700; min-width:0; max-width:100%; overflow:hidden;
             text-overflow:ellipsis; white-space:nowrap}
 
+  /* --- 업종 전 종목: 분석 안 된 구성 종목도 눌러서 바로 분석 --- */
+  .sec-all{margin:14px 0 0}
+  .sec-all-h{display:flex; align-items:baseline; justify-content:space-between; gap:8px;
+             margin:0 2px 8px; flex-wrap:wrap}
+  .sec-all-h b{font-size:13px; font-weight:800; color:var(--ink)}
+  .sec-all-h span{font-size:10.5px; color:var(--dim)}
+  .sec-rows{display:flex; flex-direction:column; gap:6px}
+  .sec-row{display:grid; grid-template-columns:minmax(0,1fr) auto auto auto auto; align-items:center;
+           gap:8px; width:100%; text-align:left; border:1px solid var(--line);
+           background:var(--card); border-radius:10px; padding:9px 11px;
+           font:inherit; color:var(--ink); cursor:pointer; min-width:0}
+  .sec-row:hover{border-color:var(--accent)}
+  .sec-row .nm{font-weight:700; font-size:12.5px; min-width:0; overflow:hidden;
+               text-overflow:ellipsis; white-space:nowrap}
+  .sec-row .nm i{font-style:normal; font-size:9.5px; color:var(--dim); margin-left:5px;
+                 border:1px solid var(--line); border-radius:4px; padding:0 3px}
+  .sec-row .cd{font-size:10px; color:var(--dim); font-variant-numeric:tabular-nums}
+  .sec-row .px{font-size:12px; font-weight:700; font-variant-numeric:tabular-nums}
+  .sec-row .ch{font-size:11.5px; font-weight:800; font-variant-numeric:tabular-nums;
+               text-align:right}
+  .sec-row .go{font-size:10px; font-weight:800; color:var(--accent); white-space:nowrap}
+  .sec-row.off{opacity:.55; cursor:default}
+  .sec-row.off .go{color:var(--dim)}
+  @media (max-width:400px){
+    .sec-row{grid-template-columns:minmax(0,1fr) auto auto auto}
+    .sec-row .cd{display:none}
+  }
+
   .sh-actions{display:flex; gap:8px; margin:0 0 12px}
   .btn{flex:1 1 0; height:46px; border-radius:14px; border:1px solid var(--line);
        background:var(--card); font-weight:700; display:flex; align-items:center;
@@ -1538,15 +1566,47 @@
   function renderFiltered(){
     var sm=(state.load&&state.load.sector_map)||{};
     var stocks=(state.load&&state.load.stocks)||{};
-    var codes=(sm[state.sector.no]||[]).slice();
+    var no=state.sector.no;
+    var codes=(sm[no]||[]).slice();
     codes.sort(function(a,b){ return num((stocks[b]||{}).score)-num((stocks[a]||{}).score); });
     $("sec-title").textContent=state.sector.name;
-    $("sec-desc").textContent="업종 내 종합 점수 순";
-    $("sec-c").textContent=codes.length+"종목";
+    $("sec-desc").textContent="업종 내 종합 점수 순 · 전 종목은 아래에서";
     var html='<div class="list-full"><button class="sec-chip" data-clear-sector="1">🏭 '+esc(state.sector.name)+
-      ' · '+codes.length+'종목 ✕</button><div style="height:8px"></div></div>';
+      ' ✕</button><div style="height:8px"></div></div>';
     html+=codes.map(function(c){ var x=stocks[c]; return x?cardHTML(x):""; }).join("");
+    html+='<div class="sec-all" id="sec-all"><div class="sec-all-h"><b>🏭 '+esc(state.sector.name)+
+      ' 전 종목</b><span>불러오는 중…</span></div></div>';
     $("list").innerHTML=html;
+    loadSectorAll(no);
+  }
+
+  /* 업종 구성 전 종목(네이버 업종 상세) — 분석 안 된 종목도 눌러서 바로 실시간 분석 */
+  function loadSectorAll(no){
+    var box=$("sec-all");
+    if(!box||!no) return;
+    var shown=(state.load&&state.load.sector_map&&state.load.sector_map[no])||[];
+    fetch("api/sector/"+encodeURIComponent(no)).then(function(r){
+      if(!r.ok) throw new Error("HTTP "+r.status);
+      return r.json();
+    }).then(function(d){
+      var b=$("sec-all");
+      if(!b) return;
+      if(!d||d.error||!(d.items||[]).length){ b.style.display="none"; return; }
+      var items=d.items.filter(function(x){ return shown.indexOf(x.code)<0; });
+      if(!items.length){ b.style.display="none"; return; }
+      b.innerHTML='<div class="sec-all-h"><b>🏭 '+esc(d.name||state.sector.name)+' 전 종목</b>'+
+        '<span>'+items.length+'종목 · 눌러서 분석</span></div>'+
+        '<div class="sec-rows">'+items.map(function(x){
+          var off=!!x.preferred;
+          return '<button class="sec-row'+(off?" off":"")+'" type="button"'+
+            (off?"":' data-open="'+esc(x.code)+'"')+'>'+
+            '<span class="nm">'+esc(x.name)+(off?'<i>우선주</i>':'')+'</span>'+
+            '<span class="cd">'+esc(x.code)+'</span>'+
+            '<span class="px">'+won(x.price)+'</span>'+
+            '<span class="ch '+cls(x.chg)+'">'+pct(x.chg)+'</span>'+
+            '<span class="go">'+(off?"-":"분석 →")+'</span></button>';
+        }).join("")+'</div>';
+    }).catch(function(){ var b=$("sec-all"); if(b) b.style.display="none"; });
   }
 
   /* ---------------- intraday ---------------- */

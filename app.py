@@ -12,6 +12,7 @@ GET /api/search?q=       전 종목(all_stocks: 이름·코드·초성) + 네이
 
 import datetime
 import json
+import time
 import math
 import os
 import re
@@ -1612,6 +1613,97 @@ def search_all(conn, q, limit=12):
                     "status": r["status"] or "",
                     "src": "db" if r["score"] is not None else "all"})
     return out
+
+
+# ------------------------------------------------------- 업종 전 종목
+SECTOR_API = build_db.BASE + "/api/stocks/industry/{no}?page={page}&pageSize=100"
+SECTOR_TTL = 300                     # 업종 구성·시세 5분 캐시
+_SECTOR_CACHE = {}
+_SECTOR_LOCK = threading.Lock()
+
+
+def _sector_live(no):
+    """네이버 업종 구성 종목(전 종목) — 실패하면 빈 목록."""
+    items, name, total = [], "", None
+    try:
+        sess = build_db.session()
+        for page in (1, 2, 3):
+            d = build_db.get_json(sess, SECTOR_API.format(no=no, page=page),
+                                  tries=1, timeout=6) or {}
+            gi = d.get("groupInfo") or {}
+            name = name or gi.get("name") or ""
+            if gi.get("totalCount") is not None:
+                total = int(gi.get("totalCount") or 0)
+            elif d.get("totalCount") is not None:
+                total = int(d.get("totalCount") or 0)
+            rows = d.get("stocks") or []
+            for x in rows:
+                code = str(x.get("itemCode") or "")
+                if not CODE_RE.match(code):
+                    continue
+                items.append({
+                    "code": code, "name": x.get("stockName") or code,
+                    "price": analyst.to_float(x.get("closePrice")),
+                    "chg": analyst.to_float(x.get("fluctuationsRatio"), 0.0),
+                    "market": "코스피" if str(x.get("sosok")) == "0" else "코스닥",
+                    "value": analyst.to_float(x.get("accumulatedTradingValue"), 0.0) or 0.0,
+                    "preferred": bool(re.search(r"우(?:B|C|\(전환\))?$|\d우", str(x.get("stockName") or ""))),
+                })
+            if not rows or len(rows) < 100 or (total and len(items) >= total):
+                break
+    except Exception:                                       # noqa: BLE001
+        return [], name, total
+    return items, name, total
+
+
+def _sector_db(no):
+    """DB sector_members 폴백 — 네이버가 막혔을 때."""
+    items, name = [], ""
+    conn = db()
+    if conn is None:
+        return items, name
+    try:
+        row = conn.execute("SELECT sector_name FROM sector_members WHERE sector_no=? LIMIT 1",
+                           (no,)).fetchone()
+        name = (row[0] if row else "") or ""
+        for r in conn.execute(
+                "SELECT s.code,s.name,s.market,s.price,s.change_pct,s.trading_value "
+                "FROM sector_members m JOIN stocks s ON s.code=m.code "
+                "WHERE m.sector_no=? ORDER BY s.market_value DESC", (no,)):
+            items.append({"code": r["code"], "name": r["name"], "market": r["market"],
+                          "price": r["price"], "chg": round(r["change_pct"] or 0, 2),
+                          "value": (r["trading_value"] or 0) / 1e8, "preferred": False})
+    except sqlite3.Error:
+        pass
+    finally:
+        conn.close()
+    return items, name
+
+
+@app.get("/api/sector/<no>")
+def sector(no):
+    """업종 구성 전 종목(네이버 업종 상세) — 누르면 그 종목 실시간 분석으로 연결된다."""
+    no = (no or "").strip()
+    if not re.match(r"^\d{1,4}$", no):
+        return jsonify(error="bad_sector"), 400
+    now = time.time()
+    with _SECTOR_LOCK:
+        hit = _SECTOR_CACHE.get(no)
+    if hit and now - hit[0] < SECTOR_TTL:
+        return jsonify(hit[1])
+    items, name, total = _sector_live(no)
+    src = "naver"
+    if not items:
+        items, db_name = _sector_db(no)
+        name = name or db_name
+        src = "db"
+    items.sort(key=lambda x: (x.get("value") or 0), reverse=True)
+    payload = {"ok": True, "no": no, "name": name or "",
+               "total": total if total else len(items), "src": src,
+               "items": items}
+    with _SECTOR_LOCK:
+        _SECTOR_CACHE[no] = (now, payload)
+    return jsonify(payload)
 
 
 @app.get("/api/search")
