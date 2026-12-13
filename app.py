@@ -745,6 +745,7 @@ REFRESH_LIMIT = int(os.environ.get("AUTO_REFRESH_LIMIT") or 0)   # 검증용(0=�
 KST = datetime.timezone(datetime.timedelta(hours=9))
 _REFRESH_LOCK = threading.Lock()
 _REFRESH_RUNNING = {"on": False}
+_REFRESH_MODE = {"mode": "full"}   # model=구버전 모델 재학습(--rebuild-only) / full=장 마감 수집
 
 
 def _refresh_stamp_text(dt):
@@ -856,6 +857,8 @@ def _auto_refresh_due(conn, now, state):
     if state.get("running") and last_try and \
             now - last_try < datetime.timedelta(minutes=REFRESH_TIMEOUT // 60 + 10):
         return "running"
+    if _model_outdated(conn):
+        return "model"            # 4구간 예측 등 새 모델 코드로 올라왔는데 DB 모델이 구버전
     last_scan = _last_scan_time(conn)
     if last_scan and now - last_scan < datetime.timedelta(minutes=REFRESH_STALE_MIN):
         return "fresh"
@@ -877,6 +880,17 @@ def _auto_refresh_due(conn, now, state):
     return "stale" if trade_day < _prev_weekday(now.date()) else "idle"
 
 
+def _model_outdated(conn):
+    """DB에 저장된 MLP가 지금 코드의 모델 버전보다 낮은가(구조 변경 시 자동 재학습)."""
+    try:
+        row = conn.execute("SELECT v FROM meta WHERE k='mlp_model'").fetchone()
+        if not row or not row[0]:
+            return False
+        return int(json.loads(row[0]).get("v") or 0) < int(ml_model.VERSION)
+    except Exception:                                       # noqa: BLE001
+        return False
+
+
 def _maybe_trigger_auto_refresh():
     """`/api/load`에서 부른다 — 조건이 맞을 때만 백그라운드 스레드를 띄우고 즉시 돌아온다."""
     if not AUTO_REFRESH or not os.path.exists(DB_PATH):
@@ -890,7 +904,7 @@ def _maybe_trigger_auto_refresh():
             reason = _auto_refresh_due(conn, now, _refresh_state())
         finally:
             conn.close()
-        if reason not in ("window", "stale"):
+        if reason not in ("window", "stale", "model"):
             return None
         with _REFRESH_LOCK:                     # 같은 순간의 여러 요청도 시도 기록은 한 번만
             if _REFRESH_RUNNING["on"]:
@@ -909,6 +923,7 @@ def _maybe_trigger_auto_refresh():
             if not _save_refresh_state(state):
                 return None      # 시도 기록을 남길 수 없는 환경(읽기 전용 DATA_DIR)이면 돌리지 않는다
             _REFRESH_RUNNING["on"] = True
+        _REFRESH_MODE["mode"] = "model" if reason == "model" else "full"
         threading.Thread(target=_auto_refresh_worker, args=(reason, now), daemon=True).start()
         return reason
     except Exception:                                    # noqa: BLE001
@@ -994,7 +1009,9 @@ def _auto_refresh_worker(reason, started):
             src.close()
         # 2) build_db.py를 subprocess로 실행 — 작업 폴더(DATA_DIR)는 임시 폴더
         cmd = [sys.executable, os.path.join(HERE, "build_db.py")]
-        if REFRESH_LIMIT:
+        if _REFRESH_MODE.get("mode") == "model":
+            cmd += ["--rebuild-only"]        # 네트워크 없이 새 모델 재학습 + 전체 재분석
+        elif REFRESH_LIMIT:
             cmd += ["--limit", str(REFRESH_LIMIT)]
         env = dict(os.environ, DATA_DIR=build_dir, PYTHONUNBUFFERED="1")
         log_path = os.path.join(_refresh_dir(), "build.log")
@@ -1067,7 +1084,8 @@ def _auto_refresh_worker(reason, started):
             state["last_ok"] = _refresh_stamp_text(finish)
             state["last_error"] = None
             state["ok_count"] = int(state.get("ok_count") or 0) + 1
-            if trade_old and trade_new and str(trade_new) <= str(trade_old) \
+            if reason != "model" and trade_old and trade_new \
+                    and str(trade_new) <= str(trade_old) \
                     and not _in_refresh_window(finish):
                 state["quiet_until"] = _refresh_stamp_text(
                     finish + datetime.timedelta(hours=REFRESH_QUIET_H))
