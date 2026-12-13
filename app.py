@@ -160,6 +160,45 @@ def _migrate_recs_v2(conn, seed):
     conn.execute("INSERT OR REPLACE INTO meta (k, v) VALUES ('recs_v2_seeded', '1')")
 
 
+_SEED_MLP = [None]          # 시드 신경망(버전, JSON 원문) 캐시 — 프로세스당 한 번만 푼다
+
+
+def _seed_mlp():
+    if _SEED_MLP[0] is None:
+        try:
+            import _seed_recs
+            raw = (_seed_recs.load_seed().get("metas") or {}).get("mlp_model") or ""
+            _SEED_MLP[0] = (int(json.loads(raw).get("v") or 0), raw)
+        except Exception:                                   # noqa: BLE001
+            _SEED_MLP[0] = (0, "")
+    return _SEED_MLP[0]
+
+
+def _upgrade_model_from_seed(conn):
+    """시드(_seed_recs.py)의 신경망이 DB보다 새 버전이면 그걸로 바꾼다.
+
+    전체 재학습(build_db --rebuild-only)이 오래 걸리는 미니앱 샌드박스에서도 새 모델을
+    바로 쓰게 하는 빠른 길이다. 저장된 분석 값은 재학습이 끝날 때 한 번에 맞춰지고,
+    그 전에는 /api/stock이 지금 모델로 그 종목만 다시 계산해 보여 준다.
+    """
+    sv, raw = _seed_mlp()
+    if not raw or sv <= 0:
+        return False
+    try:
+        row = conn.execute("SELECT v FROM meta WHERE k='mlp_model'").fetchone()
+        cur = int(json.loads(row[0]).get("v") or 0) if row and row[0] else 0
+    except Exception:                                       # noqa: BLE001
+        cur = 0
+    if sv <= cur:
+        return False
+    try:
+        conn.execute("INSERT OR REPLACE INTO meta(k, v) VALUES('mlp_model', ?)", (raw,))
+        conn.commit()
+    except sqlite3.Error:
+        return False
+    return True
+
+
 def _ensure_seeded(conn):
     try:
         has_tbl = conn.execute(
@@ -169,6 +208,7 @@ def _ensure_seeded(conn):
         has_mlp = conn.execute("SELECT 1 FROM meta WHERE k='mlp_model'").fetchone()
         v2_done = _recs_v2_done(conn)
         if has_tbl and cnt > 0 and has_mlp and v2_done:
+            _upgrade_model_from_seed(conn)      # 시드가 더 새 모델이면 그것으로
             return
         import _seed_recs
         seed = _seed_recs.load_seed()
@@ -1421,6 +1461,73 @@ def live_report(code, regime=None, row=None, model=None):
     return a, chart, week, month
 
 
+def _mlp_stale(a, model):
+    """저장된 리포트의 신경망 값이 지금 코드·모델보다 오래됐는가.
+
+    구모델(2출력)·구버전(v4, CNN 없음)로 만든 분석이면 상세 화면이 옛 확률을
+    보여 주게 되므로, 그럴 때만 요청 시점에 다시 계산한다.
+    """
+    if not model:
+        return False
+    m = (a or {}).get("mlp") or {}
+    if not m or any(m.get("prob_d%d" % h) is None for h in (1, 3, 5, 10)):
+        return True
+    if (model.get("cnn") or {}) and "cnn" not in m:
+        return True
+    try:
+        return int(m.get("v") or 0) < int(model.get("v") or 0)
+    except (TypeError, ValueError):
+        return False
+
+
+def _fresh_mlp(conn, code, model):
+    """DB 일봉·뉴스·수급으로 MLP + 1D CNN을 지금 모델로 다시 계산한다(종목 1개 ~10ms).
+
+    미니앱 샌드박스처럼 전체 재학습(build_db --rebuild-only)이 오래 걸리는 곳에서도
+    상세 화면이 새 앙상블을 바로 보여 주도록 하는 빠른 경로다. 재학습이 끝나 저장된
+    분석에 새 값이 들어가면 이 경로는 더 이상 쓰이지 않는다.
+    """
+    try:
+        rows = conn.execute("SELECT date,open,high,low,close,volume FROM bars "
+                            "WHERE code=? ORDER BY date DESC LIMIT 300", (code,)).fetchall()
+    except sqlite3.Error:
+        return None
+    if not rows or len(rows) < 30:
+        return None
+    bars = [{"d": r[0], "o": r[1], "h": r[2], "l": r[3], "c": r[4], "v": r[5]}
+            for r in reversed(rows)]
+    news, discs, research, flows, metrics = [], [], [], [], {}
+    try:
+        news = [{"dt": r[0], "title": r[1]} for r in conn.execute(
+            "SELECT dt,title FROM news WHERE code=? ORDER BY dt DESC", (code,)).fetchall()]
+        discs = [{"dt": r[0], "title": r[1]} for r in conn.execute(
+            "SELECT dt,title FROM disclosures WHERE code=? ORDER BY dt DESC",
+            (code,)).fetchall()]
+        research = [{"dt": r[0], "title": r[1]} for r in conn.execute(
+            "SELECT dt,title FROM research WHERE code=? ORDER BY dt DESC",
+            (code,)).fetchall()]
+        flows = [{"date": r[0], "foreign": r[1], "organ": r[2], "individual": r[3],
+                  "foreign_rate": r[4], "close": r[5], "volume": r[6]}
+                 for r in conn.execute("SELECT date,frgn,organ,indiv,foreign_rate,"
+                                       "close,volume FROM flows WHERE code=? ORDER BY date DESC",
+                                       (code,)).fetchall()]
+        mrow = conn.execute("SELECT json FROM metrics WHERE code=?", (code,)).fetchone()
+        metrics = json.loads(mrow[0]) if mrow and mrow[0] else {}
+    except (sqlite3.Error, ValueError):
+        pass
+    try:
+        jsig = analyst.jerry_signal(bars, flows, news, discs, research,
+                                    {"target": (metrics or {}).get("target"),
+                                     "recomm": None, "date": None})
+    except Exception:                                       # noqa: BLE001
+        jsig = None
+    try:
+        return ml_model.predict_for_bars(bars, model, jerry_signal=jsig,
+                                         news=news, disclosures=discs, research=research)
+    except Exception:                                       # noqa: BLE001
+        return None
+
+
 @app.get("/api/stock/<code>")
 def stock(code):
     if not CODE_RE.match(code):
@@ -1443,6 +1550,10 @@ def stock(code):
                 suspended = bool(row["is_suspended"]) if row is not None else False
                 a.update(status_fields(managed, suspended, row))
                 if model:
+                    if _mlp_stale(a, model):        # 구모델로 만든 분석은 지금 모델로 다시 계산
+                        fresh = _fresh_mlp(conn, code, model)
+                        if fresh:
+                            a["mlp"] = fresh
                     a["mlp"] = dict(a.get("mlp") or {}, model=ml_model.public_info(model))
                 # 저장된 리포트만으로 단기·중장기 목표가와 새 ANALYST NOTE를 즉시 계산한다
                 a.update(analyst.compute_targets_and_note(a))
