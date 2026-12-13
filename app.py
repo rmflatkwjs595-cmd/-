@@ -842,24 +842,19 @@ def _in_refresh_window(now):
 
 
 def _refresh_alive(state):
-    """갱신용 자식 프로세스가 실제로 살아 있는가.
+    """갱신이 아직 돌고 있는가 — 상태 표시가 8분 안이면 진행 중으로 본다.
 
-    컨테이너가 다시 뜨면 자식만 사라지고 상태 파일에는 running이 남는다 — 그대로 두면
-    다음 갱신이 한 시간 가까이 막히므로, 마지막 시도가 8분을 넘고 자식도 없으면 멈춘 것으로 본다.
+    컨테이너가 다시 뜨면 자식만 사라지고 상태 파일에는 running이 남는다. 게다가 PID는
+    좁은 컨테이너에서 재사용되어 '살아 있다'로 잘못 읽히기 쉬우므로, PID 대신 마지막 시도
+    시각으로 판단한다. 진짜로 오래 걸리는 빌드는 build.lock 파일 잠금이 중복 실행을 막는다.
     """
-    pid = state.get("child_pid")
-    if pid:
-        try:
-            if _pid_alive(pid):
-                return True
-        except Exception:                                   # noqa: BLE001
-            pass
     try:
         last_try = _refresh_stamp(state.get("last_try"))
     except Exception:                                       # noqa: BLE001
         last_try = None
-    return bool(last_try and datetime.datetime.now(KST) - last_try
-                < datetime.timedelta(minutes=8))
+    if not last_try:
+        return False
+    return datetime.datetime.now(KST) - last_try < datetime.timedelta(minutes=8)
 
 
 def _pid_alive(pid):
