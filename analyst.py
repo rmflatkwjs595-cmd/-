@@ -2270,7 +2270,7 @@ def compute_targets_and_note(a):
     rr = numv(sc.get("rr"))
     risk = (entry - stop) if (stop and entry > stop) else None
 
-    # ---------------------------------------------- 단기 목표가 (1~4주)
+    # ---------------------------------------------- 스윙 목표가 (1~4주)
     floor = close * 1.05
     if score >= 75:
         cap_pct = 1.20
@@ -2445,7 +2445,7 @@ def compute_targets_and_note(a):
     if news_txt:
         p1 += " 뉴스·공시는 " + (news_txt if news_txt[-1] in ".!?" else news_txt + "입니다.")
 
-    p2 = "이를 종합해 단기(1~4주) 목표가는 %s(현재가 %+.1f%%)%s 봅니다 — %s." % (
+    p2 = "이를 종합해 스윙(1~4주) 목표가는 %s(현재가 %+.1f%%)%s 봅니다 — %s." % (
         fm(short_val), short_pct, pt(fm(short_val) + ")", ("으로", "로")), " · ".join(basis_short[:3]))
     p2 += " 중장기(3~6개월) 목표가는 %s(현재가 %+.1f%%)입니다 — %s." % (
         fm(mid_val), mid_pct, " · ".join(basis_mid[:3]))
@@ -2462,7 +2462,7 @@ def compute_targets_and_note(a):
 
     p3 = "매수 구간 %s~%s, 손절 %s 기준 손익비 %.2f로 지금은 '%s' 의견입니다." % (
         fm(buy_lo), fm(buy_hi), fm(stop), rr, stance)
-    p3 += " 단기 목표가에 닿으면 분할로 이익을 챙기고, 손절가를 이탈하면 정리하는 규칙을 함께 두세요."
+    p3 += " 스윙 목표가에 닿으면 분할로 이익을 챙기고, 손절가를 이탈하면 정리하는 규칙을 함께 두세요."
 
     paras = [p1, p2, p3]
     text = " ".join(paras)
@@ -2471,7 +2471,7 @@ def compute_targets_and_note(a):
         "note_summary": text,
         "note_paras": paras,
         "short_target": {
-            "label": "단기 목표가", "horizon": "1~4주",
+            "label": "스윙 목표가", "horizon": "1~4주",
             "price": short_val, "pct": round(short_pct, 1),
             "basis": " · ".join(basis_short[:3]), "basis_items": basis_short,
             "basis_brief": brief_short,
