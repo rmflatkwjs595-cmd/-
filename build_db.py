@@ -240,6 +240,37 @@ def get_chart(sess, code, count=500, timeframe="day"):
     return []
 
 
+_FCHART_ROWS = {}
+
+
+def fchart_bar_rows(code, count=200, sess=None):
+    """bars 테이블에 없는 종목(전 종목 복기)의 일봉을 네이버 fchart에서 즉석 조회한다.
+
+    반환: [(date, open, high, low, close, volume), ...] (오래된 순)
+    · 조회는 성공했는데 봉이 없으면 [] — 상장폐지 등 실제로 자료가 없는 종목
+    · 네트워크·응답 오류로 끝나면 None — 채점하지 않고 건너뛰라는 뜻
+    같은 실행 안에서 같은 종목을 두 번 받지 않도록 캐시한다.
+    """
+    if code in _FCHART_ROWS:
+        return _FCHART_ROWS[code]
+    url = FCHART.format(code=code, tf="day", count=count)
+    s = sess or session()
+    out = None
+    for attempt in range(3):
+        try:
+            r = s.get(url, timeout=15)
+            if r.status_code == 200:
+                out = [(b["d"], b["o"], b["h"], b["l"], b["c"], b["v"])
+                       for b in analyst.parse_fchart(r.content)]
+                break
+        except Exception:                                   # noqa: BLE001
+            pass
+        time.sleep(0.4 * (attempt + 1))
+    if out is not None:
+        _FCHART_ROWS[code] = out
+    return out
+
+
 CODE_RE = re.compile(r"^[0-9A-Z]{6}$")
 CHOSEONG = "ㄱㄲㄴㄷㄸㄹㅁㅂㅃㅅㅆㅇㅈㅉㅊㅋㅌㅍㅎ"
 FUND_WORDS = ("스팩", "SPAC", "기업인수목적", "리츠", "클래스",
@@ -1102,7 +1133,7 @@ def repair_source_review_note(conn, log=print):
     return n
 
 
-def evaluate_recommendations(conn, log=print):
+def evaluate_recommendations(conn, log=print, bars_for=None):
     """pending 추천을 이후 실제 일봉으로 채점한다.
 
     · 고가 ≥ 목표가가 먼저 → hit_target (목표 달성)
@@ -1110,11 +1141,15 @@ def evaluate_recommendations(conn, log=print):
     · 20거래일이 지나도 둘 다 안 닿으면 → expired (종가 기준 수익률)
     같은 날 목표가·손절가를 모두 건드리면 시가에서 가까운 쪽을 먼저 닿은 것으로 본다.
     수익률은 모두 추천 당시 종가(rec_price) 대비 %다.
+
+    bars_for(code) -> [(date,o,h,l,c,v), ...] | None: bars 테이블에 없는 종목
+    (전 종목 복기 등)의 일봉을 밖에서 받아 오는 함수. 없으면 fchart에서 즉석 조회한다.
     """
     cur = conn.cursor()
     rows = cur.execute(
         "SELECT id,rec_date,code,name,rec_price,target_price,stop_price,score,mlp_prob,source "
         "FROM recommendation_history WHERE status='pending' ORDER BY rec_date").fetchall()
+    market_last = cur.execute("SELECT MAX(date) FROM bars").fetchone()[0] or ""
     counts = {"hit_target": 0, "hit_stop": 0, "expired": 0, "progress": 0}
     for (rid, rec_date, code, name, rec_price, target, stop,
          score, mlp, source) in rows:
@@ -1122,25 +1157,38 @@ def evaluate_recommendations(conn, log=print):
                            "WHERE code=? AND date>? ORDER BY date LIMIT ?",
                            (code, rec_date, REC_HORIZON)).fetchall()
         rec_price = int(rec_price or 0)
-        if not bars:
-            alive = cur.execute("SELECT 1 FROM bars WHERE code=? LIMIT 1", (code,)).fetchone()
-            if not alive:
+        base_vol = None
+        code_last = cur.execute("SELECT MAX(date) FROM bars WHERE code=?",
+                                (code,)).fetchone()[0]
+        # bars 테이블에 없거나 최근 봉이 시장 기준일보다 뒤처진 종목(전 종목 복기 등)은
+        # 네이버 fchart 일봉을 즉석 조회해 채점한다. 조회 실패는 건너뛰고 다음 실행에서 다시 본다.
+        if not bars or (code_last or "") < market_last:
+            ext = (bars_for or fchart_bar_rows)(code)
+            if ext is None:
+                if not bars:
+                    counts["progress"] += 1
+                    continue
+            elif ext:
+                fresh = [b for b in ext if b[0] > rec_date][:REC_HORIZON]
+                prev = [b for b in ext if b[0] <= rec_date][-20:]
+                base_vol = (sum((b[5] or 0) for b in prev) / float(len(prev))) if prev else 0.0
+                if fresh:
+                    bars = fresh
+                elif not bars:
+                    continue                 # 조회는 됐지만 추천 뒤 거래일이 아직 없다
+            elif not bars and not code_last:
                 cur.execute("UPDATE recommendation_history SET status='expired', "
                             "review_note=?, updated_at=? WHERE id=?",
                             ("추천 뒤 종목 원자료가 수집 대상에서 빠져(관리·거래정지 등) "
                              "가격으로 채점할 수 없었습니다.", _now(), rid))
                 counts["expired"] += 1
-            else:
-                note = analyst.rec_review_note({
-                    "status": "pending", "days": 0, "rec_price": rec_price,
-                    "target_price": target, "stop_price": stop, "score": score,
-                    "mlp_prob": mlp, "source": source})
-                cur.execute("UPDATE recommendation_history SET review_note=?, updated_at=? "
-                            "WHERE id=?", (note, _now(), rid))
+                continue
+        if not bars:
             continue
-        prev = cur.execute("SELECT volume FROM bars WHERE code=? AND date<=? "
-                           "ORDER BY date DESC LIMIT 20", (code, rec_date)).fetchall()
-        base_vol = (sum((v[0] or 0) for v in prev) / float(len(prev))) if prev else 0.0
+        if base_vol is None:
+            prev = cur.execute("SELECT volume FROM bars WHERE code=? AND date<=? "
+                               "ORDER BY date DESC LIMIT 20", (code, rec_date)).fetchall()
+            base_vol = (sum((v[0] or 0) for v in prev) / float(len(prev))) if prev else 0.0
 
         hi = lo = None
         status, days, hit_bar, flip = None, 0, None, 0
@@ -1167,9 +1215,11 @@ def evaluate_recommendations(conn, log=print):
                     "min_ret": min_ret, "rec_price": rec_price,
                     "target_price": target, "stop_price": stop,
                     "score": score, "mlp_prob": mlp, "source": source})
-                cur.execute("UPDATE recommendation_history SET max_ret=?, min_ret=?, "
+                # hold_days도 함께 남겨야 refresh_notes가 '오늘 추천 · 채점 전'으로
+                # 되돌리지 않고 '진행 중 N거래일' 문구를 유지한다
+                cur.execute("UPDATE recommendation_history SET hold_days=?, max_ret=?, min_ret=?, "
                             "review_note=?, updated_at=? WHERE id=?",
-                            (max_ret, min_ret, note, _now(), rid))
+                            (len(bars), max_ret, min_ret, note, _now(), rid))
                 counts["progress"] += 1
                 continue
             status, days, hit_bar = "expired", REC_HORIZON, bars[-1]

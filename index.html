@@ -359,6 +359,15 @@
   .tk-sub b{color:var(--ink); font-weight:800; font-variant-numeric:tabular-nums}
   .tk-tabs{display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:2px;
            margin:0 16px 12px; padding:3px; background:var(--sunk); border-radius:12px}
+  /* 추천(Top Pick) / 전 종목 전환 */
+  .tk-src{display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:2px;
+          margin:2px 16px 10px; padding:3px; background:var(--sunk); border-radius:12px}
+  .tk-s{height:34px; border-radius:9px; font-size:12px; font-weight:800; color:var(--muted);
+        font-family:inherit; display:flex; align-items:center; justify-content:center;
+        gap:4px; min-width:0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis}
+  .tk-s.on{background:var(--card); color:var(--ink); box-shadow:var(--shadow-sm)}
+  .tk-s b{font-weight:800; font-variant-numeric:tabular-nums; color:var(--dim)}
+  .tk-s.on b{color:var(--ink2)}
   .tk-t{height:32px; border-radius:9px; font-size:11.5px; font-weight:700;
         color:var(--muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
         padding:0 2px; font-family:inherit; display:flex; align-items:center;
@@ -382,6 +391,7 @@
   .tk-bd.wait{color:var(--accent); background:var(--accent-bg)}
   .tk-sim{flex:0 0 auto; font-size:10px; color:var(--dim); background:var(--sunk);
           border-radius:5px; padding:1px 4px}
+  .tk-sim.tk-uni{color:var(--accent); background:var(--accent-bg)}
   .tk-rt{flex:0 0 auto; font-size:14px; font-weight:800; letter-spacing:-.04em;
          font-variant-numeric:tabular-nums}
   .tk-l2{display:block; font-size:11.5px; color:var(--muted); margin-top:4px;
@@ -1226,7 +1236,7 @@
     tab:"top", style:"all", sub:"mtf", gopen:false,
     load:D, watch:{}, uniq:0, sector:null,
     tf:"day", series:null, sc:null, openPrice:null, openCode:null, dat:null,
-    tk:"all", tkLimit:3, tkOpen:true, recs:null, recsFail:false,
+    tk:"all", tkLimit:3, tkOpen:true, recs:null, recsFail:false, recSrc:"live", recsUni:null,
     liveCards:{}, watchTry:{}
   };
 
@@ -1704,7 +1714,19 @@
 
   function tkStats(){ return (state.load&&state.load.rec_stats)||null; }
 
+  /* 복기 화면 기준 — live: 발굴한 Top Pick(과거 시뮬 포함), universe: 코스피·코스닥 전 종목 */
+  function tkSrc(){ return state.recSrc||"live"; }
+
+  function tkPack(){
+    var s=tkStats()||{};
+    if(tkSrc()==="universe"){
+      return (s.src&&s.src.universe)||{n:0,hit:0,stop:0,exp:0,wait:0,graded:0,win:null,aw:null,al:null};
+    }
+    return s;
+  }
+
   function tkRows(){
+    if(tkSrc()==="universe") return (state.recsUni&&state.recsUni.items)||[];
     var s=tkStats()||{};
     if(state.recs&&state.recs.items&&state.recs.items.length) return state.recs.items.slice();
     return (s.recent||[]).slice();
@@ -1747,7 +1769,8 @@
       '<span class="tk-l1">'+
         '<span class="tk-dt">'+esc(r.d||"")+'</span>'+
         '<span class="tk-nm">'+esc(r.nm||r.code)+'</span>'+
-        (r.src==="sim"?'<span class="tk-sim">시뮬</span>':'')+
+        (r.src==="sim"?'<span class="tk-sim">시뮬</span>':
+          (r.src==="universe"?'<span class="tk-sim tk-uni">전종목</span>':''))+
         '<span class="tk-bd '+tag+'">'+(TK_BADGE[tag]||"진행")+'</span>'+tkRetHTML(r)+
       '</span>'+
       '<span class="tk-l2">'+esc(l2)+'</span>'+
@@ -1764,10 +1787,20 @@
       return head+'<div class="tk-none">아직 채점할 추천 이력이 없습니다.<br>'+
         '스캔이 돌면 그날 Top Pick이 기록되고, 목표가·손절가 도달을 이후 일봉으로 자동 채점합니다.</div>';
     }
-    var total=num(s.n)||1, hit=num(s.hit), stop=num(s.stop), exp=num(s.exp), wait=num(s.wait);
-    var win=isNum(s.win)?Math.round(num(s.win))+"%":"-";
+    var uni=tkSrc()==="universe";
+    var p=tkPack()||{};
+    var srcBtn=function(k,x,n){ return '<button class="tk-s'+(tkSrc()===k?" on":"")+'" data-recsrc="'+k+'">'+x+' <b>'+num(n)+'</b></button>'; };
+    var mode='<div class="tk-src">'+srcBtn("live","추천(Top Pick)",s.live)+srcBtn("universe","전 종목",s.uni)+'</div>';
+    var total=num(p.n)||1, hit=num(p.hit), stop=num(p.stop), exp=num(p.exp), wait=num(p.wait);
+    var win=isNum(p.win)?Math.round(num(p.win))+"%":"-";
     var seg=function(n,c){ return n? '<i class="'+c+'" style="width:'+(n/total*100).toFixed(1)+'%"></i>' : ""; };
-    var html=head+
+    var sub=uni?
+      '전 종목 <b>'+num(p.n)+'</b>건 · 채점 <b>'+num(p.graded)+'</b>건 · 이길 때 <b>'+tkPct(p.aw)+'</b> · 질 때 <b>'+tkPct(p.al)+'</b><br>'+
+      '코스피·코스닥 전 상장종목을 일봉·거래량만으로 경량 분석한 성적입니다':
+      '이길 때 <b>'+tkPct(p.aw)+'</b> · 질 때 <b>'+tkPct(p.al)+'</b><br>'+
+      '실전 <b>'+num(s.live)+'</b>건 · 과거 시뮬 <b>'+num(s.sim)+'</b>건 · '+
+      '복기 <b>'+num(s.w)+'</b>배 가중';
+    var html=head+mode+
       '<div class="tk-kpi">'+
         '<div class="big"><span class="k">적중률</span><b>'+win+'</b></div>'+
         '<div class="tk-counts">'+
@@ -1778,18 +1811,17 @@
         '</div>'+
       '</div>'+
       '<div class="tk-bar">'+seg(hit,"hit")+seg(stop,"stop")+seg(exp,"exp")+seg(wait,"wait")+'</div>'+
-      '<div class="tk-sub">이길 때 <b>'+tkPct(s.aw)+'</b> · 질 때 <b>'+tkPct(s.al)+'</b><br>'+
-        '실전 <b>'+num(s.live)+'</b>건 · 과거 시뮬 <b>'+num(s.sim)+'</b>건 · '+
-        '복기 <b>'+num(s.w)+'배</b> 가중</div>';
+      '<div class="tk-sub">'+sub+'</div>';
     if(!(full||state.tkOpen)) return html;
     html+='<div class="tk-tabs">'+TK_TABS.map(function(t){
-      var c=t.k==="all"?total:num(s[t.k]);
+      var c=t.k==="all"?total:num(p[t.k]);
       return '<button class="tk-t'+(state.tk===t.k?" on":"")+'" data-tk="'+t.k+'">'+t.x+' <b>'+c+'</b></button>';
     }).join("")+'</div>';
     var rows=tkFiltered();
     if(!rows.length){
-      html+='<div class="tk-none">'+(state.recs?"해당 상태의 추천이 아직 없습니다.":
-        "최근 10건만 먼저 보여 주고 있습니다.")+'</div>';
+      html+='<div class="tk-none">'+(!uni&&state.recs?"해당 상태의 추천이 아직 없습니다.":
+        (uni?(state.recsUni?"해당 상태의 전 종목 복기가 아직 없습니다.":"전 종목 복기를 불러오는 중입니다…"):
+          "최근 10건만 먼저 보여 주고 있습니다."))+'</div>';
     }else{
       var shown=rows.slice(0,state.tkLimit);
       html+='<div class="tk-list">'+shown.map(tkRowHTML).join("")+'</div>';
@@ -1799,7 +1831,8 @@
     }
     html+='<div class="tk-foot">배지 수익률은 목표가·손절가를 터치한 가격 기준(추천 당시 종가 대비), 만료는 20거래일 종료 종가 기준입니다. '+
       '목표가는 매수구간 대비 최소 +4.5%로 짧아 적중률이 높게 보일 수 있으니 이길 때·질 때 평균 수익률을 함께 보세요. '+
-      '과거 시뮬은 그 시점 가격·거래량만 재현했습니다.</div>';
+      '과거 시뮬은 그 시점 가격·거래량만 재현했습니다.'+
+      (uni?' 전 종목은 펀더멘털·수급·재료를 뺀 경량 분석이라 Top Pick 성적과 직접 비교하기보다 시장 전체의 흐름을 보는 참고치로 쓰세요.':'')+'</div>';
     return html;
   }
 
@@ -1818,6 +1851,15 @@
       if(d&&d.items){ state.recs=d; repaintTracker(); }
       else { state.recsFail=true; }
     }).catch(function(){ state.recsFail=true; });
+  }
+
+  /* 전 종목 복기 목록 — 누를 때 한 번만 받아 온다(2,000건 넘는 목록이라 기본 탭에서 안 받는다) */
+  function loadRecsUni(){
+    if(state.recsUni||state.recsUniFail) return;
+    fetch("api/recs?src=universe&limit=600").then(function(r){ return r.json(); }).then(function(d){
+      if(d&&d.items){ state.recsUni=d; repaintTracker(); }
+      else { state.recsUniFail=true; }
+    }).catch(function(){ state.recsUniFail=true; });
   }
 
   /* ---------------- 🎯 매수가 도달 TOP 10 ---------------- */
@@ -1972,12 +2014,13 @@
     }
     if(state.tab==="intraday"){ renderIntraday(); return; }
     if(state.tab==="review"){
-      var rs=tkStats()||{};
+      var rs=tkPack()||{};
       $("sec-title").textContent="AI 추천 복기";
       $("sec-desc").textContent="목표가·손절가 도달을 자동 채점";
       el.innerHTML=trackerHTML(true);
       $("sec-c").textContent=num(rs.n)?num(rs.n)+"건":"-";
       loadRecs();
+      if(tkSrc()==="universe") loadRecsUni();
       return;
     }
     if(state.tab==="watch"){
@@ -2077,6 +2120,10 @@
   document.addEventListener("click",function(e){
     var tk=e.target.closest("[data-tk]");
     if(tk){ state.tk=tk.getAttribute("data-tk")||"all"; state.tkLimit=3; repaintTracker(); return; }
+    var rs=e.target.closest("[data-recsrc]");
+    if(rs){ state.recSrc=rs.getAttribute("data-recsrc")||"live"; state.tk="all"; state.tkLimit=3;
+      if(state.recSrc==="universe") loadRecsUni();
+      repaintTracker(); return; }
     var more=e.target.closest("[data-tk-more]");
     if(more){ state.tkLimit+=20; repaintTracker(); return; }
     var tg=e.target.closest("[data-tk-toggle]");
