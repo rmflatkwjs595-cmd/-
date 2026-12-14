@@ -1027,6 +1027,30 @@ def _auto_refresh_due(conn, now, state):
             return "running"
     if _model_outdated(conn):
         return "model"            # 4구간 예측 등 새 모델 코드로 올라왔는데 DB 모델이 구버전
+    # 0) DB가 직전 거래일보다 오래되었으면 GitHub 배포본 즉시 동기화
+    try:
+        trade_cur = _scan_trade_date(conn)
+        prev_w = _prev_weekday(now.date()).isoformat()
+        if not trade_cur or str(trade_cur)[:10] < prev_w or (now.hour >= 9 and str(trade_cur)[:10] < now.date().isoformat()):
+            import urllib.request
+            gh_url = "https://raw.githubusercontent.com/rmflatkwjs595-cmd/-/main/analyst.db"
+            req = urllib.request.Request(gh_url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=12) as resp:
+                if resp.status == 200:
+                    raw_data = resp.read()
+                    if len(raw_data) > 10_000_000:
+                        tmp_sync = DB_PATH + ".sync.tmp"
+                        with open(tmp_sync, "wb") as f_sync:
+                            f_sync.write(raw_data)
+                        if _built_db_ok(tmp_sync):
+                            os.replace(tmp_sync, DB_PATH)
+                            return "fresh"
+                        else:
+                            try: os.remove(tmp_sync)
+                            except OSError: pass
+    except Exception:
+        pass
+
     last_scan = _last_scan_time(conn)
     if last_scan and now - last_scan < datetime.timedelta(minutes=REFRESH_STALE_MIN):
         return "fresh"
@@ -1170,6 +1194,39 @@ def _auto_refresh_worker(reason, started):
         _save_refresh_state(state)
         return
     try:
+        # 0) GitHub 저장소에 배포된 최신 analyst.db가 있으면 먼저 동기화 다운로드 시도
+        try:
+            import urllib.request
+            gh_url = "https://raw.githubusercontent.com/rmflatkwjs595-cmd/-/main/analyst.db"
+            req = urllib.request.Request(gh_url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                if resp.status == 200:
+                    raw_data = resp.read()
+                    if len(raw_data) > 10_000_000:
+                        tmp_gh = DB_PATH + ".gh.tmp"
+                        with open(tmp_gh, "wb") as f_gh:
+                            f_gh.write(raw_data)
+                        if _built_db_ok(tmp_gh):
+                            os.replace(tmp_gh, DB_PATH)
+                            finish = datetime.datetime.now(KST)
+                            conn = sqlite3.connect(DB_PATH, timeout=30)
+                            try:
+                                conn.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('scanned_ts',?)",
+                                             (str(int(finish.timestamp())),))
+                                conn.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('scanned_at',?)",
+                                             (_refresh_stamp_text(finish),))
+                                conn.commit()
+                            finally:
+                                conn.close()
+                            trade_new = _db_trade_date(DB_PATH)
+                            ok = True
+                            return
+                        else:
+                            try: os.remove(tmp_gh)
+                            except OSError: pass
+        except Exception:
+            pass
+
         # 1) 지금 DB를 임시 폴더로 복사(추천 이력·MLP 가중치·패턴 풀을 그대로 이어 간다)
         shutil.rmtree(build_dir, ignore_errors=True)
         os.makedirs(build_dir, exist_ok=True)
@@ -1280,6 +1337,46 @@ def _auto_refresh_worker(reason, started):
 
 
 # --------------------------------------------------------------------- load
+@app.get("/api/sync")
+def api_sync():
+    """GitHub에 올라간 최신 DB 강제 동기화."""
+    try:
+        import urllib.request
+        gh_url = "https://raw.githubusercontent.com/rmflatkwjs595-cmd/-/main/analyst.db"
+        req = urllib.request.Request(gh_url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            if resp.status == 200:
+                raw_data = resp.read()
+                if len(raw_data) > 10_000_000:
+                    tmp_p = DB_PATH + ".sync.tmp"
+                    with open(tmp_p, "wb") as f_s:
+                        f_s.write(raw_data)
+                    if _built_db_ok(tmp_p):
+                        os.replace(tmp_p, DB_PATH)
+                        finish = datetime.datetime.now(KST)
+                        conn = sqlite3.connect(DB_PATH, timeout=30)
+                        try:
+                            conn.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('scanned_ts',?)",
+                                         (str(int(finish.timestamp())),))
+                            conn.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('scanned_at',?)",
+                                         (_refresh_stamp_text(finish),))
+                            conn.commit()
+                        finally:
+                            conn.close()
+                        state = _refresh_state()
+                        state["running"] = False
+                        state["last_ok"] = _refresh_stamp_text(finish)
+                        _save_refresh_state(state)
+                        return jsonify({"ok": True, "trade_date": _db_trade_date(DB_PATH), "size": len(raw_data)})
+                    else:
+                        try: os.remove(tmp_p)
+                        except OSError: pass
+                        return jsonify({"ok": False, "error": "db verification failed"}), 500
+        return jsonify({"ok": False, "error": "download status not 200"}), 502
+    except Exception as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 500
+
+
 @app.get("/api/load")
 def load():
     _maybe_trigger_auto_refresh()          # 조건이 맞을 때만 스레드로 — 응답은 기다리지 않는다
