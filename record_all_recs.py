@@ -115,7 +115,7 @@ def insert_rows(conn, rows, dry=False, log=print):
         codes = [r["code"] for r in rows]
         for i in range(0, len(codes), 400):
             chunk = codes[i:i + 400]
-            recorded = set(r[0] for r in cur.execute(
+            recorded |= set(r[0] for r in cur.execute(
                 "SELECT code FROM recommendation_history WHERE rec_date=? AND code IN (%s)"
                 % ",".join("?" * len(chunk)),
                 [rows[0]["rec_date"]] + chunk).fetchall())
@@ -201,6 +201,8 @@ def main():
     ap.add_argument("--limit", type=int, default=0, help="앞 N종목만(시험용)")
     ap.add_argument("--workers", type=int, default=10)
     ap.add_argument("--bars", type=int, default=200, help="받을 일봉 수(180~200)")
+    ap.add_argument("--missing-max", type=int, default=300,
+                    help="대상 목록 밖 pending 종목을 따로 조회할 최대 수")
     ap.add_argument("--cache-bars", type=int, default=90, help="채점용으로 남길 봉 수")
     ap.add_argument("--keep-days", type=int, default=30, help="universe 복기 보관 거래일")
     ap.add_argument("--no-prune", action="store_true")
@@ -268,15 +270,24 @@ def main():
     # 5) pending 일괄 채점 — 방금 받은 일봉을 우선 쓰고, 없으면 fchart에서 즉석 조회
     graded = None
     if not args.no_evaluate:
-        missing = [c for c in pending_codes if c not in eval_cache]
-        for code in missing:                       # 대상에서 빠진 종목(관리 지정 등)
-            try:
-                rws = fetch_day(code, args.bars)
-            except Exception:                      # noqa: BLE001
-                rws = None
-            if rws:
-                eval_cache[code] = rws[-args.cache_bars:]
-        log("[채점] pending %d종목 · 일봉 확보 %d종목" % (len(pending_codes), len(eval_cache)))
+        target_codes = set(i[0] for i in items)
+        # 대상 목록에 아예 없는 종목(관리 지정 등으로 빠진 종목)만 따로 받아 온다 —
+        # 대상 종목인데 봉이 없던 경우는 이미 확인한 것이라 다시 받지 않는다.
+        missing = [c for c in pending_codes
+                   if c not in eval_cache and c not in target_codes][:args.missing_max]
+        if missing:
+            def fetch_missing(code):
+                try:
+                    rws = fetch_day(code, args.bars)
+                except Exception:                          # noqa: BLE001
+                    rws = None
+                return code, rws
+            with ThreadPoolExecutor(max_workers=max(1, args.workers)) as ex:
+                for code, rws in ex.map(fetch_missing, missing):
+                    if rws:
+                        eval_cache[code] = rws[-args.cache_bars:]
+        log("[채점] pending %d종목 · 일봉 확보 %d종목 (대상밖 추가조회 %d종목)" % (
+            len(pending_codes), len(eval_cache), len(missing)))
 
         def bars_for(code):
             return eval_cache.get(code)

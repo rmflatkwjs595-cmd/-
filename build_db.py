@@ -1133,7 +1133,7 @@ def repair_source_review_note(conn, log=print):
     return n
 
 
-def evaluate_recommendations(conn, log=print, bars_for=None):
+def evaluate_recommendations(conn, log=print, bars_for=None, online=True):
     """pending 추천을 이후 실제 일봉으로 채점한다.
 
     · 고가 ≥ 목표가가 먼저 → hit_target (목표 달성)
@@ -1144,6 +1144,8 @@ def evaluate_recommendations(conn, log=print, bars_for=None):
 
     bars_for(code) -> [(date,o,h,l,c,v), ...] | None: bars 테이블에 없는 종목
     (전 종목 복기 등)의 일봉을 밖에서 받아 오는 함수. 없으면 fchart에서 즉석 조회한다.
+    online=False면 네트워크 조회 없이 bars 테이블만으로 채점한다 — 서버 자동 갱신처럼
+    매시간 도는 경로에서 전 종목(2,300종목)을 fchart로 긁지 않게 하기 위함이다.
     """
     cur = conn.cursor()
     rows = cur.execute(
@@ -1163,7 +1165,10 @@ def evaluate_recommendations(conn, log=print, bars_for=None):
         # bars 테이블에 없거나 최근 봉이 시장 기준일보다 뒤처진 종목(전 종목 복기 등)은
         # 네이버 fchart 일봉을 즉석 조회해 채점한다. 조회 실패는 건너뛰고 다음 실행에서 다시 본다.
         if not bars or (code_last or "") < market_last:
-            ext = (bars_for or fchart_bar_rows)(code)
+            if bars_for is not None:
+                ext = bars_for(code)
+            else:
+                ext = fchart_bar_rows(code) if online else None
             if ext is None:
                 if not bars:
                     counts["progress"] += 1
@@ -1510,14 +1515,14 @@ def main():
             purge_excluded(conn, excl)
         print("[추천 이력] 과거 pending 채점 · 시뮬 시드 · 복기가중 재학습")
         repair_source_review_note(conn)
-        evaluate_recommendations(conn)
+        evaluate_recommendations(conn, online=False)
         if args.reseed_sim:
             n = conn.execute("DELETE FROM recommendation_history "
                              "WHERE source='sim'").rowcount
             conn.commit()
             print("    기존 시뮬 추천 %d건 삭제 → 새 로직으로 재현" % max(0, n or 0))
         seed_simulated_recommendations(conn)
-        evaluate_recommendations(conn)
+        evaluate_recommendations(conn, online=False)
         build_pattern_pool(conn)
         model = ml_model.train_from_db(conn, log=print)
         if model:
@@ -1529,7 +1534,7 @@ def main():
         print("재분석 완료: %d종목" % n)
         log_rise_mix(conn)
         record_recommendations(conn)
-        evaluate_recommendations(conn)
+        evaluate_recommendations(conn, online=False)
         _rebuild_sectors(conn)
         conn.close()
         return 0
@@ -1624,9 +1629,9 @@ def main():
     # 여기서 meta를 읽으면 오늘 추천이 전일 날짜로 기록된다.
     trade_date = cur.execute("SELECT MAX(date) FROM bars").fetchone()[0]
     repair_source_review_note(conn)           # 예전 컬럼 순서 버그로 뒤바뀜 행 정정
-    evaluate_recommendations(conn)            # 지난 추천을 실제 일봉으로 먼저 채점
+    evaluate_recommendations(conn, online=False)   # 지난 추천을 실제 일봉으로 먼저 채점
     seed_simulated_recommendations(conn)      # 처음 한 번만 — 과거 일봉 재현 기록
-    evaluate_recommendations(conn)            # 시뮬 기록도 바로 채점
+    evaluate_recommendations(conn, online=False)   # 시뮬 기록도 바로 채점
     build_pattern_pool(conn)
     nn = ml_model.train_from_db(conn, log=print)
     if nn:
@@ -1639,7 +1644,7 @@ def main():
     print("    재계산 %d종목 (볼린저·RSI탈출·이평수렴·ATR·거래량·OBV·매물대·VWAP·RS·유사패턴·타점 반영)" % n_recalc)
     log_rise_mix(conn)
     record_recommendations(conn, trade_date)  # 그날 Top Pick을 실전 기록으로 남긴다
-    evaluate_recommendations(conn)
+    evaluate_recommendations(conn, online=False)
     # rebuild()가 analysis를 엔진 값으로 다시 채우므로, 제리 판단은 그 뒤에 얹는다
     restore_jerry(conn, jerry_snap, trade_date)
 
