@@ -1020,7 +1020,11 @@ def _auto_refresh_due(conn, now, state):
     """지금 갱신해도 되는가 — 가벼운 확인만 한다(네트워크·빌드 없음)."""
     last_try = _refresh_stamp(state.get("last_try"))
     if state.get("running") and _refresh_alive(state):
-        return "running"
+        # 재시작 뒤 pid가 재사용되면 끝난 빌드가 '실행 중'으로 남아 갱신을 영구히 막는다.
+        # 20분 넘게 끝나지 않은 실행은 죽은 것으로 보고 다시 시도한다.
+        stuck = last_try and now - last_try > datetime.timedelta(minutes=20)
+        if not stuck:
+            return "running"
     if _model_outdated(conn):
         return "model"            # 4구간 예측 등 새 모델 코드로 올라왔는데 DB 모델이 구버전
     last_scan = _last_scan_time(conn)
