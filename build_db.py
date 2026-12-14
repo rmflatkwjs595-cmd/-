@@ -1167,8 +1167,12 @@ def evaluate_recommendations(conn, log=print, bars_for=None, online=True):
         if not bars or (code_last or "") < market_last:
             if bars_for is not None:
                 ext = bars_for(code)
+            elif online and source != "universe":
+                # Top Pick처럼 하루 몇 건인 기록만 즉석 조회한다 — 전 종목(2,300건)을
+                # 여기서 하나씩 받으면 한 번에 몇 분씩 걸리므로 record_all_recs가 맡는다.
+                ext = fchart_bar_rows(code)
             else:
-                ext = fchart_bar_rows(code) if online else None
+                ext = None
             if ext is None:
                 if not bars:
                     counts["progress"] += 1
