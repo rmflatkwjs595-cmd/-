@@ -1378,6 +1378,62 @@ def refresh_finance(conn, log=print, workers=6):
     return done[0]
 
 
+JERRY_KEYS = ("jerry_signal", "jerry_updated", "note_paras", "comment", "summary")
+
+
+def snapshot_jerry(conn):
+    """재수집 전에 제리가 직접 확정한 판단(점수·시그널·리포트)을 떠 둔다.
+
+    build_db는 analysis 행을 엔진 결과로 덮어쓰므로, 그대로 두면 스캔할 때마다
+    제리 판단이 지워진다. jerry_updated가 기록된 행만 모아 두었다가 같은 기준일이면 되돌린다.
+    """
+    snap = {}
+    try:
+        rows = conn.execute("SELECT code, score, json FROM analysis").fetchall()
+    except sqlite3.Error:
+        return snap
+    for code, score, raw in rows:
+        try:
+            d = json.loads(raw)
+        except (TypeError, ValueError):
+            continue
+        if not d.get("jerry_updated"):
+            continue
+        keep = {k: d[k] for k in JERRY_KEYS if k in d}
+        keep["score"] = score if score is not None else d.get("score")
+        snap[code] = keep
+    return snap
+
+
+def restore_jerry(conn, snap, trade_date, log=print):
+    """같은 기준일 사본이면 제리 판단을 엔진 결과 위에 다시 얹는다."""
+    if not snap or not trade_date:
+        return 0
+    cur = conn.cursor()
+    n = 0
+    for code, keep in snap.items():
+        if str(keep.get("jerry_updated") or "")[:10] != str(trade_date)[:10]:
+            continue                     # 전날 판단은 새 기준일에 쓰지 않는다
+        row = cur.execute("SELECT score, json FROM analysis WHERE code=?", (code,)).fetchone()
+        if not row:
+            continue
+        d = json.loads(row[1])
+        if d.get("jerry_updated"):
+            continue                     # 이번 스캔에서 이미 새로 쓴 판단이면 그대로 둔다
+        d.update({k: v for k, v in keep.items() if k != "score"})
+        if keep.get("score") is not None:
+            d["score"] = keep["score"]
+            if isinstance(d.get("scores"), dict):
+                d["scores"]["total"] = keep["score"]
+        cur.execute("UPDATE analysis SET score=?, json=? WHERE code=?",
+                    (d.get("score"), json.dumps(d, ensure_ascii=False), code))
+        n += 1
+    conn.commit()
+    if n:
+        log("    제리 판단 유지 %d종목 (기준일 %s)" % (n, trade_date))
+    return n
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--limit", type=int, default=0)
@@ -1499,6 +1555,7 @@ def main():
         return res
 
     ok = 0
+    jerry_snap = snapshot_jerry(conn)          # 엔진 결과로 덮기 전에 제리 판단을 떠 둔다
     with ThreadPoolExecutor(max_workers=args.workers) as ex:
         for res in ex.map(work, universe):
             if not res:
@@ -1533,6 +1590,8 @@ def main():
     log_rise_mix(conn)
     record_recommendations(conn, trade_date)  # 그날 Top Pick을 실전 기록으로 남긴다
     evaluate_recommendations(conn)
+    # rebuild()가 analysis를 엔진 값으로 다시 채우므로, 제리 판단은 그 뒤에 얹는다
+    restore_jerry(conn, jerry_snap, trade_date)
 
     cur.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('global',?)",
                 (json.dumps(glob, ensure_ascii=False),))

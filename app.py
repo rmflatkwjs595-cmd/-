@@ -144,6 +144,22 @@ def favicon():
 
 
 # ------------------------------------------------------------------ helpers
+def _keep_jerry_note(a, computed):
+    """제리가 직접 쓴 ANALYST NOTE가 있으면 엔진 문장으로 덮지 않는다.
+
+    compute_targets_and_note()는 저장된 리포트로 문단을 다시 만들기 때문에 그대로 두면
+    제리가 확정한 문장이 요청마다 사라진다. jerry_updated가 있는 리포트는 문단·코멘트를
+    저장본으로 되돌리고, 목표가·손절가 같은 계산 값만 새로 받는다.
+    """
+    stored = a.get("note_paras") if a.get("jerry_updated") else None
+    merged = dict(a)
+    merged.update(computed or {})
+    if stored:
+        merged["note_paras"] = stored
+        merged["comment"] = a.get("comment") or " ".join(stored)
+    return merged
+
+
 def _recs_v2_done(conn):
     try:
         row = conn.execute("SELECT v FROM meta WHERE k='recs_v2_seeded'").fetchone()
@@ -1670,7 +1686,7 @@ def stock(code):
                             a["mlp"] = fresh
                     a["mlp"] = dict(a.get("mlp") or {}, model=ml_model.public_info(model))
                 # 저장된 리포트만으로 단기·중장기 목표가와 새 ANALYST NOTE를 즉시 계산한다
-                a.update(analyst.compute_targets_and_note(a))
+                a = _keep_jerry_note(a, analyst.compute_targets_and_note(a))
                 return jsonify(report=a, bars=candles["day"], ma=mas["day"],
                                candles_day=candles["day"], candles_week=candles["week"],
                                candles_month=candles["month"], candles_year=candles["year"],
