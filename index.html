@@ -2489,8 +2489,8 @@
       '<div class="stage3">'+body+'</div>'+
       (r.note?'<div class="tiny" style="padding:6px 11px 8px">'+esc(r.note)+'</div>':'')+
       (older?'<div class="tk-hist">'+older+'</div>':'')+
-      '<div class="tiny" style="padding:0 11px 9px">1차는 추천 다음 거래일, 2차는 20거래일, '+
-      '3차는 Top Pick 기준 60거래일까지 터치 여부로 채점합니다.</div></div>';
+      '<div class="tiny" style="padding:0 11px 9px">1차는 추천 다음 거래일, 2차는 카드의 목표가(보수적 스윙) 기준 20거래일, '+
+      '3차는 Top Pick 기준 60거래일까지 터치 여부로 채점합니다. 목표가·손절가는 추천 당시 값입니다.</div></div>';
   }
 
   function renderSheet(dat){
