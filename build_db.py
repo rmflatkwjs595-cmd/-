@@ -1513,6 +1513,9 @@ def main():
     save_market(conn, market)
 
     print("[4.5/6] 추천 이력 채점 · 과거 시뮬 시드 · 패턴 풀 · 신경망 학습(복기가중) · 재계산")
+    # 기준일은 meta가 아니라 방금 저장한 일봉에서 먼저 확정한다 — meta는 마지막에 갱신되므로
+    # 여기서 meta를 읽으면 오늘 추천이 전일 날짜로 기록된다.
+    trade_date = cur.execute("SELECT MAX(date) FROM bars").fetchone()[0]
     repair_source_review_note(conn)           # 예전 컬럼 순서 버그로 뒤바뀜 행 정정
     evaluate_recommendations(conn)            # 지난 추천을 실제 일봉으로 먼저 채점
     seed_simulated_recommendations(conn)      # 처음 한 번만 — 과거 일봉 재현 기록
@@ -1528,10 +1531,9 @@ def main():
     n_recalc = rebuild(conn)
     print("    재계산 %d종목 (볼린저·RSI탈출·이평수렴·ATR·거래량·OBV·매물대·VWAP·RS·유사패턴·타점 반영)" % n_recalc)
     log_rise_mix(conn)
-    record_recommendations(conn)              # 그날 Top Pick을 실전 기록으로 남긴다
+    record_recommendations(conn, trade_date)  # 그날 Top Pick을 실전 기록으로 남긴다
     evaluate_recommendations(conn)
 
-    trade_date = cur.execute("SELECT MAX(date) FROM bars").fetchone()[0]
     cur.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('global',?)",
                 (json.dumps(glob, ensure_ascii=False),))
     cur.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('industry_groups',?)",
