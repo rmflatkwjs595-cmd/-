@@ -1096,8 +1096,10 @@ def backfill_stage_targets(conn, log=None):
     실제 당시의 당일·중장기 목표가는 남아 있지 않으므로, 추천가와 2차 목표가에서
     단타 +3%·중장기 +12% 수준의 합리적 기본값을 만들어 넣는다. 새로 기록되는 추천은
     analyst.stage_targets()가 계산한 실제 3단 목표가로 들어간다.
+    제리가 목표가(target_price)를 직접 고친 pending 추천은 2차 목표를 그 값에 맞춘다.
     """
     cur = conn.cursor()
+    n = 0
     try:
         rows = cur.execute(
             "SELECT id,rec_price,target_price,target_swing,target_day,target_long "
@@ -1116,11 +1118,31 @@ def backfill_stage_targets(conn, log=None):
             "hit_stage=COALESCE(hit_stage, CASE status WHEN 'hit_target' THEN 'swing' "
             "WHEN 'hit_stop' THEN 'stop' WHEN 'expired' THEN 'expired' ELSE 'pending' END) "
             "WHERE id=?", (sw, day, long_t, rid))
-    if rows:
+        n += 1
+    # 제리가 목표가를 직접 고친 pending 추천 → 2차 목표를 그 값으로 맞추고 순서만 보정
+    try:
+        rows = cur.execute(
+            "SELECT id,rec_price,target_price,target_day,target_long FROM recommendation_history "
+            "WHERE status='pending' AND target_price IS NOT NULL "
+            "AND COALESCE(target_swing,-1)<>COALESCE(target_price,-2)").fetchall()
+    except sqlite3.Error:
+        rows = []
+    for rid, rec, tp, td, tl in rows:
+        sw = int(round(float(tp)))
+        day = int(td or 0) or int(round(float(rec or sw) * 1.03))
+        long_t = int(tl or 0) or int(round(max(sw * 1.06, float(rec or sw) * 1.12)))
+        if day >= sw:
+            day = max(int(round(float(rec or sw) * 1.005)), int(round(sw * 0.985)))
+        if long_t <= sw:
+            long_t = int(round(sw * 1.06))
+        cur.execute("UPDATE recommendation_history SET target_swing=?, target_day=?, "
+                    "target_long=? WHERE id=?", (sw, day, long_t, rid))
+        n += 1
+    if n:
         conn.commit()
         if log:
-            log("    3단 목표가 백필: %d건(단타·스윙·중장기)" % len(rows))
-    return len(rows)
+            log("    3단 목표가 백필·정렬: %d건(단타·스윙·중장기)" % n)
+    return n
 
 
 def _scan_stages(bars, day_t, swing_t, long_t, stop):
@@ -1198,9 +1220,9 @@ def refresh_today_targets(conn, trade_date=None, log=None):
         st = analyst.stage_targets(a)
         if not st:
             continue
-        cur.execute("UPDATE recommendation_history SET target_day=?, target_swing=?, "
-                    "target_long=?, review_note=? WHERE id=?",
-                    (st["target_day"], st["target_swing"], st["target_long"],
+        cur.execute("UPDATE recommendation_history SET target_day=?, target_long=?, "
+                    "review_note=? WHERE id=?",
+                    (st["target_day"], st["target_long"],
                      analyst.rec_review_note({
                          "status": "pending", "days": 0,
                          "rec_price": a.get("price"),
