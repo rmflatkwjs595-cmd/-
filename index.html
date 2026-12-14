@@ -357,6 +357,36 @@
   .tk-bar .wait{background:var(--gold-line)}
   .tk-sub{padding:0 16px 12px; font-size:11.5px; color:var(--ink2); line-height:1.55}
   .tk-sub b{color:var(--ink); font-weight:800; font-variant-numeric:tabular-nums}
+  /* 3단계(1차 단타·2차 스윙·3차 중장기) 달성 */
+  .tk-stage{display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:6px; padding:0 16px 12px}
+  .tk-stage button{display:flex; flex-direction:column; gap:2px; align-items:flex-start;
+    border:1px solid var(--line2); border-radius:11px; padding:7px 9px; background:var(--card);
+    text-align:left; min-width:0}
+  .tk-stage button.on{border-color:var(--accent); background:var(--accent-bg)}
+  .tk-stage .k{font-size:10.5px; color:var(--muted); white-space:nowrap; overflow:hidden;
+    text-overflow:ellipsis; max-width:100%}
+  .tk-stage .v{display:flex; align-items:baseline; gap:4px; width:100%}
+  .tk-stage b{font-size:16px; font-weight:800; letter-spacing:-.04em; font-variant-numeric:tabular-nums}
+  .tk-stage i{font-size:10px; font-style:normal; color:var(--dim)}
+  .tk-stg{display:inline-flex; gap:2px; flex:0 0 auto}
+  .tk-stg i{font-size:9.5px; font-style:normal; font-weight:800; padding:1px 4px; border-radius:5px;
+    background:var(--sunk); color:var(--dim)}
+  .tk-stg i.on{background:var(--up-bg); color:var(--up)}
+  .tk-stg i.on.l3{background:var(--accent-bg); color:var(--accent)}
+  .stage3{display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:6px; padding:9px 11px 4px}
+  .stage3 .s3{border:1px solid var(--line2); border-radius:11px; padding:8px 9px; min-width:0}
+  .stage3 .s3.on{border-color:var(--up); background:var(--up-bg)}
+  .stage3 .s3.long.on{border-color:var(--accent); background:var(--accent-bg)}
+  .stage3 .k{font-size:10.5px; color:var(--muted); white-space:nowrap}
+  .stage3 b{display:block; font-size:14.5px; font-weight:800; letter-spacing:-.03em; margin-top:2px}
+  .stage3 i{display:block; font-size:10px; font-style:normal; color:var(--dim); margin-top:1px;
+    white-space:nowrap; overflow:hidden; text-overflow:ellipsis}
+  .stage3 .s3.on i{color:var(--ink2)}
+  .tk-hist{display:flex; flex-direction:column; gap:0; padding:0 11px}
+  .tk-hist .hi{display:flex; align-items:center; gap:6px; width:100%;
+    border-top:1px solid var(--line2); padding:7px 0; font-size:11.5px; color:var(--muted)}
+  .tk-hist .d{flex:0 0 auto; color:var(--dim); font-variant-numeric:tabular-nums}
+  .tk-hist .n{flex:1 1 auto; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
   .tk-tabs{display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:2px;
            margin:0 16px 12px; padding:3px; background:var(--sunk); border-radius:12px}
   /* 추천(Top Pick) / 전 종목 전환 */
@@ -1236,7 +1266,7 @@
     tab:"top", style:"all", sub:"mtf", gopen:false,
     load:D, watch:{}, uniq:0, sector:null,
     tf:"day", series:null, sc:null, openPrice:null, openCode:null, dat:null,
-    tk:"all", tkLimit:3, tkOpen:true, recs:null, recsFail:false, recSrc:"live", recsUni:null,
+    tk:"all", tkStage:"", tkLimit:3, tkOpen:true, recs:null, recsFail:false, recSrc:"live", recsUni:null,
     liveCards:{}, watchTry:{}
   };
 
@@ -1735,7 +1765,17 @@
   function tkFiltered(){
     var rows=tkRows();
     if(state.tk!=="all") rows=rows.filter(function(r){ return r.st===state.tk; });
+    if(state.tkStage) rows=rows.filter(function(r){
+      return state.tkStage==="long"? !!r.hl : state.tkStage==="swing"? !!r.hs : !!r.hd; });
     return rows;
+  }
+
+  /* 3단계 배지 — 1차 단타 · 2차 스윙 · 3차 중장기 (달성한 단계만 켜진다) */
+  function tkStgHTML(r){
+    var cells=[["1차",r.hd,""],["2차",r.hs,""],["3차",r.hl,"l3"]];
+    return '<span class="tk-stg">'+cells.map(function(c){
+      return '<i class="'+(c[1]?"on "+c[2]:"")+'">'+c[0]+'</i>';
+    }).join("")+'</span>';
   }
 
   function tkPct(v){
@@ -1762,7 +1802,8 @@
     var l2b="목표 "+won(r.tg)+" · 손절 "+won(r.sl)+((tag==="wait"&&isNum(r.mn))? " · 최저 "+tkPct(r.mn) : "");
     var note=r.note||"";
     if(tag==="wait"){
-      note=(isNum(r.dy)&&r.dy>0)? ("진행 중 "+r.dy+"거래일 · 채점 계속") :
+      var dy=(r.dy!=null)? r.dy : r.days;
+      note=(isNum(dy)&&dy>0)? ("진행 중 "+dy+"거래일 · 채점 계속"+(r.hd?" · 1차 달성":"")) :
         "오늘 추천 · 다음 스캔부터 채점";
     }
     return '<button class="tk-row" data-tk-open="'+esc(r.code)+'">'+
@@ -1771,12 +1812,25 @@
         '<span class="tk-nm">'+esc(r.nm||r.code)+'</span>'+
         (r.src==="sim"?'<span class="tk-sim">시뮬</span>':
           (r.src==="universe"?'<span class="tk-sim tk-uni">전종목</span>':''))+
-        '<span class="tk-bd '+tag+'">'+(TK_BADGE[tag]||"진행")+'</span>'+tkRetHTML(r)+
+        '<span class="tk-bd '+tag+'">'+(TK_BADGE[tag]||"진행")+'</span>'+tkStgHTML(r)+tkRetHTML(r)+
       '</span>'+
       '<span class="tk-l2">'+esc(l2)+'</span>'+
       '<span class="tk-l2">'+esc(l2b)+'</span>'+
       (note?'<span class="tk-l3">'+esc(note)+'</span>':'')+
     '</button>';
+  }
+
+  /* 3단계 달성 타일 — 누르면 그 단계를 달성한 추천만 걸러 본다 */
+  function stageTiles(p){
+    var st=(p&&p.stages)||{};
+    var cells=[["day","1차 단타",st.day,st.pday],["swing","2차 스윙",st.swing,st.pswing],
+               ["long","3차 중장기",st.long,st.plong]];
+    return '<div class="tk-stage">'+cells.map(function(c){
+      return '<button class="'+(state.tkStage===c[0]?"on":"")+'" data-tkstage="'+c[0]+'">'+
+        '<span class="k">'+c[1]+'</span>'+
+        '<span class="v"><b>'+num(c[2])+'</b><i>'+(isNum(c[3])?num(c[3])+"%":"-")+'</i></span>'+
+      '</button>';
+    }).join("")+'</div>';
   }
 
   function trackerBody(full){
@@ -1811,6 +1865,7 @@
         '</div>'+
       '</div>'+
       '<div class="tk-bar">'+seg(hit,"hit")+seg(stop,"stop")+seg(exp,"exp")+seg(wait,"wait")+'</div>'+
+      stageTiles(p)+
       '<div class="tk-sub">'+sub+'</div>';
     if(!(full||state.tkOpen)) return html;
     html+='<div class="tk-tabs">'+TK_TABS.map(function(t){
@@ -1830,8 +1885,10 @@
       }
     }
     html+='<div class="tk-foot">배지 수익률은 목표가·손절가를 터치한 가격 기준(추천 당시 종가 대비), 만료는 20거래일 종료 종가 기준입니다. '+
+      '목표가는 3단계로 채점합니다 — 1차 단타는 추천 다음 거래일, 2차 스윙은 20거래일, 3차 중장기는 Top Pick 기준 60거래일까지 터치 여부. '+
+      '적중률은 기존과 같이 2차 스윙 목표 달성 기준이고, 위의 1·2·3차 숫자는 단계별로 따로 센 것입니다. '+
       '목표가는 매수구간 대비 최소 +4.5%로 짧아 적중률이 높게 보일 수 있으니 이길 때·질 때 평균 수익률을 함께 보세요. '+
-      '과거 시뮬은 그 시점 가격·거래량만 재현했습니다.'+
+      '과거 시뮬은 그 시점 가격·거래량만 재현했고, 3단계 배포 전 기록의 1·3차 목표는 추천가 기준 추정치입니다.'+
       (uni?' 전 종목은 펀더멘털·수급·재료를 뺀 경량 분석이라 Top Pick 성적과 직접 비교하기보다 시장 전체의 흐름을 보는 참고치로 쓰세요.':'')+'</div>';
     return html;
   }
@@ -2119,9 +2176,16 @@
 
   document.addEventListener("click",function(e){
     var tk=e.target.closest("[data-tk]");
-    if(tk){ state.tk=tk.getAttribute("data-tk")||"all"; state.tkLimit=3; repaintTracker(); return; }
+    if(tk){ state.tk=tk.getAttribute("data-tk")||"all"; state.tkStage=""; state.tkLimit=3;
+      repaintTracker(); return; }
     var rs=e.target.closest("[data-recsrc]");
-    if(rs){ state.recSrc=rs.getAttribute("data-recsrc")||"live"; state.tk="all"; state.tkLimit=3;
+    if(rs){ state.recSrc=rs.getAttribute("data-recsrc")||"live"; state.tk="all"; state.tkStage="";
+      state.tkLimit=3;
+      if(state.recSrc==="universe") loadRecsUni();
+      repaintTracker(); return; }
+    var ts=e.target.closest("[data-tkstage]");
+    if(ts){ var k=ts.getAttribute("data-tkstage");
+      state.tkStage=(state.tkStage===k)? "":k; state.tk="all"; state.tkLimit=3;
       if(state.recSrc==="universe") loadRecsUni();
       repaintTracker(); return; }
     var more=e.target.closest("[data-tk-more]");
@@ -2397,6 +2461,38 @@
     }).join("");
   }
 
+  /* 상세 모달 — 이 종목의 추천이 3단계(1차 단타·2차 스윙·3차 중장기) 중 어디까지 갔는지 */
+  var STG_NAME={"day":"1차 단타","swing":"2차 스윙","long":"3차 중장기"};
+
+  function recStagePanel(a,dat){
+    var h=(dat&&dat.rec_hist)||[];
+    if(!h.length) return "";
+    var r=h[0];
+    var cells=[["day","1차 단타",r.td,r.hd,r.dd],["swing","2차 스윙",r.ts,r.hs,r.ds],
+               ["long","3차 중장기",r.tl,r.hl,r.dl]];
+    var body=cells.map(function(c){
+      var on=!!c[3], lbl;
+      if(on) lbl="달성"+(isNum(c[4])? " · "+c[4]+"거래일":"");
+      else if(r.st==="wait") lbl="채점 중";
+      else lbl="미달성";
+      return '<div class="s3'+(c[0]==="long"?" long":"")+(on?" on":"")+'">'+
+        '<span class="k">'+c[1]+'</span><b>'+won(c[2])+'</b><i>'+lbl+'</i></div>';
+    }).join("");
+    var tag=TK_BADGE[r.st]||"진행";
+    var older=h.slice(1,4).map(function(x){
+      return '<div class="hi"><span class="d">'+esc(x.d)+'</span>'+
+        '<span class="n">'+esc("추천 "+won(x.rec))+'</span>'+tkStgHTML(x)+
+        (isNum(x.ret)?'<span class="tk-rt '+cls(x.ret)+'">'+tkPct(x.ret)+'</span>':"")+'</div>';
+    }).join("");
+    return '<div class="panel"><div class="p-hd"><span class="l">R</span><h3>AI 추천 3단계 복기</h3>'+
+      '<span class="r">'+esc(r.d)+' 추천 · <b class="tk-bd '+r.st+'">'+tag+'</b></span></div>'+
+      '<div class="stage3">'+body+'</div>'+
+      (r.note?'<div class="tiny" style="padding:6px 11px 8px">'+esc(r.note)+'</div>':'')+
+      (older?'<div class="tk-hist">'+older+'</div>':'')+
+      '<div class="tiny" style="padding:0 11px 9px">1차는 추천 다음 거래일, 2차는 20거래일, '+
+      '3차는 Top Pick 기준 60거래일까지 터치 여부로 채점합니다.</div></div>';
+  }
+
   function renderSheet(dat){
     state.dat=dat;
     var a=dat.report||{}, sc=a.scenario||{};
@@ -2423,6 +2519,7 @@
     out+=chartPanelHTML(a,dat);
     out+=brSheetPanel(a);
     out+=plan4HTML(a,sc);
+    out+=recStagePanel(a,dat);
     out+=setupStripHTML(a);
     out+=pillsHTML(a);
     out+=actionsHTML(a);

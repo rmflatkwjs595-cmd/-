@@ -98,11 +98,16 @@ def work(item, rec_date, count, eval_cache, cache_bars, log_every=None):
     sc = a.get("scenario") or {}
     if not sc.get("target1") or not sc.get("stop") or price <= 0:
         return None
+    st = analyst.stage_targets(a)                 # 1차 단타 · 2차 스윙 · 3차 중장기
+    if not st:
+        return None
     with LOCK:
         STATS["scored"] += 1
     return {"code": code, "name": name, "rec_date": rec_date, "price": price,
             "buy_lo": int(sc.get("buy_lo") or 0), "buy_hi": int(sc.get("buy_hi") or 0),
-            "target": int(sc["target1"]), "stop": int(sc["stop"]),
+            "target": st["target_swing"], "stop": int(sc["stop"]),
+            "target_day": st["target_day"], "target_swing": st["target_swing"],
+            "target_long": st["target_long"],
             "score": int(a.get("score") or 0), "trade_date": a.get("trade_date")}
 
 
@@ -126,18 +131,21 @@ def insert_rows(conn, rows, dry=False, log=print):
             continue
         note = analyst.rec_review_note({
             "status": "pending", "days": 0, "rec_price": r["price"],
-            "target_price": r["target"], "stop_price": r["stop"],
-            "score": r["score"], "source": "universe"})
+            "target_price": r["target"], "target_day": r["target_day"],
+            "target_swing": r["target_swing"], "target_long": r["target_long"],
+            "stop_price": r["stop"], "score": r["score"], "source": "universe"})
         if dry:
             inserted += 1
             continue
         cur.execute(
             "INSERT OR IGNORE INTO recommendation_history(rec_date,code,name,rec_price,"
             "buy_low,buy_high,target_price,stop_price,score,mlp_prob,status,source,"
+            "target_day,target_swing,target_long,hit_day,hit_swing,hit_long,hit_stage,"
             "review_note,created_at,updated_at) "
-            "VALUES(?,?,?,?,?,?,?,?,?,NULL,'pending','universe',?,?,?)",
+            "VALUES(?,?,?,?,?,?,?,?,?,NULL,'pending','universe',?,?,?,0,0,0,'pending',?,?,?)",
             (r["rec_date"], r["code"], r["name"], r["price"], r["buy_lo"], r["buy_hi"],
-             r["target"], r["stop"], r["score"], note, now, now))
+             r["target"], r["stop"], r["score"], r["target_day"], r["target_swing"],
+             r["target_long"], note, now, now))
         inserted += cur.rowcount if (cur.rowcount or 0) > 0 else 0
         if not (cur.rowcount or 0):
             n_ign += 1

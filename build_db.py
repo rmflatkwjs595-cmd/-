@@ -156,11 +156,18 @@ CREATE TABLE IF NOT EXISTS sector_members (
     PRIMARY KEY (sector_no, code)
 );
 -- 실전 추천 이력 · 목표가/손절가 도달 자동 채점(복기) 기록
+-- 목표가는 3단계: target_day(1차 당일 단타) < target_swing(2차 스윙, 기존 target_price)
+--            < target_long(3차 중장기). 단계별 도달 여부를 따로 채점한다.
 CREATE TABLE IF NOT EXISTS recommendation_history (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    rec_date TEXT NOT NULL, code TEXT NOT NULL, name TEXT,
+    rec_date TEXT NOT NULL, code TEXT NOT NULL, name,
     rec_price INTEGER, buy_low INTEGER, buy_high INTEGER,
     target_price INTEGER, stop_price INTEGER,
+    target_day INTEGER, target_swing INTEGER, target_long INTEGER,
+    hit_day INTEGER DEFAULT 0, hit_swing INTEGER DEFAULT 0, hit_long INTEGER DEFAULT 0,
+    hit_stage TEXT, stop_date TEXT,
+    resolved_day_date TEXT, resolved_swing_date TEXT, resolved_long_date TEXT,
+    days_day INTEGER, days_swing INTEGER, days_long INTEGER,
     score INTEGER, mlp_prob INTEGER,
     status TEXT NOT NULL DEFAULT 'pending',
     resolved_date TEXT, hold_days INTEGER,
@@ -182,7 +189,9 @@ CREATE INDEX IF NOT EXISTS idx_flows_code ON flows(code, date);
 REC_TOP = 15          # 그날 기록하는 Top Pick 수
 REC_MAX = 20          # 65점 이상이면 최대 이만큼까지 기록
 REC_MIN_SCORE = 65
-REC_HORIZON = 20      # 채점 기간(거래일)
+REC_HORIZON = 20      # 1·2차 채점 기간(거래일)
+LONG_HORIZON = 60     # 3차 중장기(3~6개월) 목표 추적 기간 — Top Pick(live)만 이어서 본다
+STAGE_V1_KEY = "stage_v1_done"   # 3단계 채점 1회성 마이그레이션 표시
 SIM_OFFSETS = (20, 15, 10, 5)   # 과거 시뮬 추천일 — 기준일로부터 거래일 오프셋
 
 
@@ -197,7 +206,14 @@ def db():
         except sqlite3.Error:
             pass
     for col in ("hold_days INTEGER", "source TEXT NOT NULL DEFAULT 'live'",
-                "vol_ratio REAL", "flip_day INTEGER"):
+                "vol_ratio REAL", "flip_day INTEGER",
+                # 3단계 목표가·달성 채점(1차 단타 · 2차 스윙 · 3차 중장기)
+                "target_day INTEGER", "target_swing INTEGER", "target_long INTEGER",
+                "hit_day INTEGER DEFAULT 0", "hit_swing INTEGER DEFAULT 0",
+                "hit_long INTEGER DEFAULT 0", "hit_stage TEXT", "stop_date TEXT",
+                "resolved_day_date TEXT", "resolved_swing_date TEXT",
+                "resolved_long_date TEXT",
+                "days_day INTEGER", "days_swing INTEGER", "days_long INTEGER"):
         try:
             conn.execute("ALTER TABLE recommendation_history ADD COLUMN %s" % col)
         except sqlite3.Error:
@@ -1058,10 +1074,195 @@ def _trade_date(conn):
     return (row or [None])[0]
 
 
+def _stage_defaults(rec_price, swing):
+    """가격 비율로 만드는 기본 3단 목표가 — 예전 행 백필용(단타 +3% · 스윙 · 중장기 +12%)."""
+    rec, sw = int(rec_price or 0), int(swing or 0)
+    if not sw and rec:
+        sw = int(round(rec * 1.05))
+    day = int(round(rec * 1.03)) if rec else (int(round(sw * 0.98)) if sw else 0)
+    long_t = int(round(max(sw * 1.10, rec * 1.15))) if (sw or rec) else 0
+    if rec and day <= rec:
+        day = int(round(rec * 1.01))
+    if sw and day >= sw:
+        day = max(int(round(rec * 1.005)) if rec else 0, int(round(sw * 0.985)))
+    if sw and long_t <= sw:
+        long_t = int(round(sw * 1.10))
+    return day, sw, long_t
+
+
+def backfill_stage_targets(conn, log=None):
+    """3단 목표가 컬럼이 비어 있는 기존 행을 가격 비율로 채운다(반복 실행 안전).
+
+    실제 당시의 당일·중장기 목표가는 남아 있지 않으므로, 추천가와 2차 목표가에서
+    단타 +3%·중장기 +12% 수준의 합리적 기본값을 만들어 넣는다. 새로 기록되는 추천은
+    analyst.stage_targets()가 계산한 실제 3단 목표가로 들어간다.
+    """
+    cur = conn.cursor()
+    try:
+        rows = cur.execute(
+            "SELECT id,rec_price,target_price,target_swing,target_day,target_long "
+            "FROM recommendation_history WHERE target_day IS NULL OR target_swing IS NULL "
+            "OR target_long IS NULL OR hit_stage IS NULL").fetchall()
+    except sqlite3.Error:
+        return 0
+    for rid, rec, tp, tsw, td, tl in rows:
+        day, sw, long_t = _stage_defaults(rec or tp, tsw or tp)
+        cur.execute(
+            "UPDATE recommendation_history SET "
+            "target_swing=COALESCE(target_swing,?), target_day=COALESCE(target_day,?), "
+            "target_long=COALESCE(target_long,?), "
+            "hit_day=COALESCE(hit_day,0), hit_swing=COALESCE(hit_swing,0), "
+            "hit_long=COALESCE(hit_long,0), "
+            "hit_stage=COALESCE(hit_stage, CASE status WHEN 'hit_target' THEN 'swing' "
+            "WHEN 'hit_stop' THEN 'stop' WHEN 'expired' THEN 'expired' ELSE 'pending' END) "
+            "WHERE id=?", (sw, day, long_t, rid))
+    if rows:
+        conn.commit()
+        if log:
+            log("    3단 목표가 백필: %d건(단타·스윙·중장기)" % len(rows))
+    return len(rows)
+
+
+def _scan_stages(bars, day_t, swing_t, long_t, stop):
+    """일봉을 순차 탐색해 단계별 목표 도달 사실을 모은다.
+
+    · 1차 당일 단타: 첫 거래일(추천 다음 날) 고가 ≥ target_day
+    · 2차 스윙: 기간 내 고가 ≥ target_swing
+    · 3차 중장기: 기간 내 고가 ≥ target_long (live는 60거래일까지 이어서 본다)
+    같은 날 목표가와 손절가를 함께 건드리면 시가에서 가까운 쪽이 먼저 닿은 것으로 본다.
+    """
+    out = {"hit_day": 0, "hit_swing": 0, "hit_long": 0,
+           "day_date": None, "swing_date": None, "long_date": None,
+           "day_idx": None, "swing_idx": None, "long_idx": None,
+           "stop_idx": None, "stop_bar": None, "flip": 0, "hi": None, "lo": None}
+    for i, b in enumerate(bars, 1):
+        _d, o, h, l, _c, _v = b
+        if out["stop_idx"] is not None:      # 손절로 포지션이 정리된 뒤의 터치는 성과가 아니다
+            break
+        out["hi"] = h if out["hi"] is None else max(out["hi"], h)
+        out["lo"] = l if out["lo"] is None else min(out["lo"], l)
+        if day_t and i == 1 and h >= day_t and not out["hit_day"]:
+            out["hit_day"], out["day_date"], out["day_idx"] = 1, _d, i
+        if swing_t and h >= swing_t and not out["hit_swing"]:
+            out["hit_swing"], out["swing_date"], out["swing_idx"] = 1, _d, i
+        if long_t and h >= long_t and not out["hit_long"]:
+            out["hit_long"], out["long_date"], out["long_idx"] = 1, _d, i
+        if stop and l <= stop and out["stop_idx"] is None:
+            out["stop_idx"], out["stop_bar"] = i, b
+    if out["swing_idx"] and out["stop_idx"] and out["swing_idx"] == out["stop_idx"]:
+        out["flip"] = 1
+    return out
+
+
+def _stage_name(status, hd, hs, hl):
+    """달성 단계 요약 — none / day / swing / long / stop / expired / pending."""
+    if hl:
+        return "long"
+    if hs:
+        return "swing"
+    if hd:
+        return "day"
+    if status == "hit_stop":
+        return "stop"
+    if status == "expired":
+        return "expired"
+    return "pending"
+
+
+def refresh_today_targets(conn, trade_date=None, log=None):
+    """아직 하루도 지나지 않은 오늘 추천의 3단 목표가를 리포트로 다시 계산해 맞춘다.
+
+    3단계 배포 전에 기록된 당일 추천은 가격 비율 기본값(단타 +3%·중장기 +12%)이 들어 있어
+    실제 당일 단타·중장기 목표가로 한 번 바꿔 준다. 이미 채점이 시작된 행은 건드리지 않는다.
+    """
+    cur = conn.cursor()
+    trade_date = trade_date or _trade_date(conn)
+    if not trade_date:
+        return 0
+    try:
+        rows = cur.execute(
+            "SELECT id,code FROM recommendation_history WHERE rec_date=? AND source='live' "
+            "AND COALESCE(hold_days,0)=0 AND COALESCE(hit_day,0)=0 AND COALESCE(hit_swing,0)=0",
+            (trade_date,)).fetchall()
+    except sqlite3.Error:
+        return 0
+    n = 0
+    for rid, code in rows:
+        row = cur.execute("SELECT json FROM analysis WHERE code=?", (code,)).fetchone()
+        if not row or not row[0]:
+            continue
+        try:
+            a = json.loads(row[0])
+        except (TypeError, ValueError):
+            continue
+        st = analyst.stage_targets(a)
+        if not st:
+            continue
+        cur.execute("UPDATE recommendation_history SET target_day=?, target_swing=?, "
+                    "target_long=?, review_note=? WHERE id=?",
+                    (st["target_day"], st["target_swing"], st["target_long"],
+                     analyst.rec_review_note({
+                         "status": "pending", "days": 0,
+                         "rec_price": a.get("price"),
+                         "target_price": st["target_swing"],
+                         "target_day": st["target_day"],
+                         "target_swing": st["target_swing"],
+                         "target_long": st["target_long"],
+                         "stop_price": (a.get("scenario") or {}).get("stop"),
+                         "score": a.get("score"), "source": "live"}), rid))
+        n += 1
+    if n:
+        conn.commit()
+        if log:
+            log("    오늘 추천 3단 목표가 확정: %d건" % n)
+    return n
+
+
+def _rescore_existing_stages(conn, log=None):
+    """이미 채점이 끝난 예전 행의 3단계 도달 사실만 일봉으로 다시 확인한다(1회성).
+
+    status·수익률·해결일은 건드리지 않고 hit_day·hit_swing·hit_long·단계 날짜만 채운다.
+    일봉이 남아 있지 않은 행은 백필 기본값을 유지한다(다시 채점하지 않는다).
+    """
+    cur = conn.cursor()
+    try:
+        rows = cur.execute(
+            "SELECT id,rec_date,code,name,rec_price,target_day,target_swing,target_long,"
+            "stop_price,status FROM recommendation_history "
+            "WHERE status<>'pending' ORDER BY rec_date").fetchall()
+    except sqlite3.Error:
+        return 0
+    n = 0
+    for (rid, rec_date, code, name, rec_price, day_t, swing_t, long_t,
+         stop, status) in rows:
+        bars = cur.execute("SELECT date,open,high,low,close,volume FROM bars "
+                           "WHERE code=? AND date>? ORDER BY date LIMIT ?",
+                           (code, rec_date, REC_HORIZON)).fetchall()
+        if not bars:
+            continue
+        sc = _scan_stages(bars, day_t, swing_t, long_t, stop)
+        stage = _stage_name(status, sc["hit_day"], sc["hit_swing"], sc["hit_long"])
+        cur.execute(
+            "UPDATE recommendation_history SET hit_day=?, hit_swing=?, hit_long=?, "
+            "hit_stage=?, resolved_day_date=?, resolved_swing_date=?, "
+            "resolved_long_date=?, days_day=?, days_swing=?, days_long=?, stop_date=? "
+            "WHERE id=?",
+            (sc["hit_day"], sc["hit_swing"], sc["hit_long"], stage,
+             sc["day_date"], sc["swing_date"], sc["long_date"],
+             sc["day_idx"], sc["swing_idx"], sc["long_idx"],
+             (sc["stop_bar"][0] if sc["stop_bar"] else None), rid))
+        n += 1
+    conn.commit()
+    if log and n:
+        log("    기존 추천 3단계 채점 복원: %d건" % n)
+    return n
+
+
 def record_recommendations(conn, trade_date=None, log=print):
     """그날의 Top Pick(종합 상위 15 + 65점 이상)을 'pending'으로 기록한다.
 
     (rec_date, code) 유니크 키라 같은 날 다시 스캔해도 처음 기록이 유지된다.
+    3단 목표가(1차 당일 단타 · 2차 스윙 · 3차 중장기)를 함께 남겨 이후 단계별로 채점한다.
     """
     cur = conn.cursor()
     trade_date = trade_date or _trade_date(conn)
@@ -1084,23 +1285,32 @@ def record_recommendations(conn, trade_date=None, log=print):
         sc = a.get("scenario") or {}
         if not sc.get("target1") or not sc.get("stop"):
             continue
+        st = analyst.stage_targets(a)
+        if not st:
+            continue
         seen.add(code)
         note = analyst.rec_review_note({
             "status": "pending", "days": 0, "rec_price": a.get("price"),
-            "target_price": int(sc["target1"]), "stop_price": int(sc["stop"]),
+            "target_price": st["target_swing"], "target_day": st["target_day"],
+            "target_swing": st["target_swing"], "target_long": st["target_long"],
+            "stop_price": int(sc["stop"]),
             "score": int(score or 0), "mlp_prob": (a.get("mlp") or {}).get("prob_up5"),
             "source": "live"})
         picks.append((trade_date, code, a.get("name") or code,
                       int(a.get("price") or 0), int(sc.get("buy_lo") or 0),
-                      int(sc.get("buy_hi") or 0), int(sc["target1"]), int(sc["stop"]),
+                      int(sc.get("buy_hi") or 0), st["target_swing"], int(sc["stop"]),
                       int(score or a.get("score") or 0),
-                      (a.get("mlp") or {}).get("prob_up5"), "live", note, now, now))
+                      (a.get("mlp") or {}).get("prob_up5"),
+                      st["target_day"], st["target_swing"], st["target_long"],
+                      note, now, now))
     n = 0
     for p in picks:
         cur.execute(
             "INSERT OR IGNORE INTO recommendation_history(rec_date,code,name,rec_price,"
             "buy_low,buy_high,target_price,stop_price,score,mlp_prob,status,source,"
-            "review_note,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,'pending',?,?,?,?)",
+            "target_day,target_swing,target_long,hit_day,hit_swing,hit_long,hit_stage,"
+            "review_note,created_at,updated_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,'pending','live',?,?,?,0,0,0,'pending',?,?,?)",
             p)
         n += cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
     conn.commit()
@@ -1134,13 +1344,17 @@ def repair_source_review_note(conn, log=print):
 
 
 def evaluate_recommendations(conn, log=print, bars_for=None, online=True):
-    """pending 추천을 이후 실제 일봉으로 채점한다.
+    """pending 추천을 이후 실제 일봉으로 3단계 채점한다.
 
-    · 고가 ≥ 목표가가 먼저 → hit_target (목표 달성)
-    · 저가 ≤ 손절가가 먼저 → hit_stop  (손절 이탈)
-    · 20거래일이 지나도 둘 다 안 닿으면 → expired (종가 기준 수익률)
-    같은 날 목표가·손절가를 모두 건드리면 시가에서 가까운 쪽을 먼저 닿은 것으로 본다.
-    수익률은 모두 추천 당시 종가(rec_price) 대비 %다.
+    단계 정의
+    · 1차 당일 단타  : 추천 다음 거래일 고가 ≥ target_day → hit_day
+    · 2차 스윙      : 20거래일 안 고가 ≥ target_swing → hit_swing (기존 적중 판정과 같다)
+    · 3차 중장기    : 고가 ≥ target_long. Top Pick(live)은 60거래일까지 이어서 본다.
+    · 손절          : 저가 ≤ 손절가. 1·2차를 달성한 뒤 밀리면 달성 단계는 그대로 두고
+                     '분할 익절 후 잔량 손절'로 남긴다.
+    status(기존 화면 호환): 2차 스윙을 먼저 터치하면 hit_target, 손절이 먼저면 hit_stop,
+    20거래일 동안 둘 다 아니면 expired. 같은 날 양쪽을 건드리면 시가에서 가까운 쪽을 먼저
+    닿은 것으로 본다. 수익률은 모두 추천 당시 종가(rec_price) 대비 %다.
 
     bars_for(code) -> [(date,o,h,l,c,v), ...] | None: bars 테이블에 없는 종목
     (전 종목 복기 등)의 일봉을 밖에서 받아 오는 함수. 없으면 fchart에서 즉석 조회한다.
@@ -1148,16 +1362,35 @@ def evaluate_recommendations(conn, log=print, bars_for=None, online=True):
     매시간 도는 경로에서 전 종목(2,300종목)을 fchart로 긁지 않게 하기 위함이다.
     """
     cur = conn.cursor()
-    rows = cur.execute(
-        "SELECT id,rec_date,code,name,rec_price,target_price,stop_price,score,mlp_prob,source "
-        "FROM recommendation_history WHERE status='pending' ORDER BY rec_date").fetchall()
+    backfill_stage_targets(conn, log=log)
+    # 예전에 채점이 끝난 행은 단계 도달 사실만 한 번 다시 확인한다
+    try:
+        done = cur.execute("SELECT v FROM meta WHERE k=?", (STAGE_V1_KEY,)).fetchone()
+    except sqlite3.Error:
+        done = None
+    if not (done and done[0] == "1"):
+        _rescore_existing_stages(conn, log=log)
+        refresh_today_targets(conn, log=log)
+        cur.execute("INSERT OR REPLACE INTO meta(k,v) VALUES(?,?)", (STAGE_V1_KEY, "1"))
+        conn.commit()
+
+    cols = ("id,rec_date,code,name,rec_price,target_price,stop_price,score,mlp_prob,"
+            "source,target_day,target_swing,target_long")
+    rows = cur.execute("SELECT " + cols + " FROM recommendation_history "
+                       "WHERE status='pending' ORDER BY rec_date").fetchall()
     market_last = cur.execute("SELECT MAX(date) FROM bars").fetchone()[0] or ""
     counts = {"hit_target": 0, "hit_stop": 0, "expired": 0, "progress": 0}
+    counts["hit_day"] = counts["hit_swing"] = counts["hit_long"] = 0
+
     for (rid, rec_date, code, name, rec_price, target, stop,
-         score, mlp, source) in rows:
+         score, mlp, source, day_t, swing_t, long_t) in rows:
+        swing_t = int(swing_t or target or 0)
+        day_t, long_t = int(day_t or 0), int(long_t or 0)
+        # 3차 중장기까지 보는 live 추천만 60거래일치를, 나머지는 20거래일치를 받는다
+        limit = LONG_HORIZON if (source == "live" and long_t) else REC_HORIZON
         bars = cur.execute("SELECT date,open,high,low,close,volume FROM bars "
                            "WHERE code=? AND date>? ORDER BY date LIMIT ?",
-                           (code, rec_date, REC_HORIZON)).fetchall()
+                           (code, rec_date, limit)).fetchall()
         rec_price = int(rec_price or 0)
         base_vol = None
         code_last = cur.execute("SELECT MAX(date) FROM bars WHERE code=?",
@@ -1178,7 +1411,7 @@ def evaluate_recommendations(conn, log=print, bars_for=None, online=True):
                     counts["progress"] += 1
                     continue
             elif ext:
-                fresh = [b for b in ext if b[0] > rec_date][:REC_HORIZON]
+                fresh = [b for b in ext if b[0] > rec_date][:limit]
                 prev = [b for b in ext if b[0] <= rec_date][-20:]
                 base_vol = (sum((b[5] or 0) for b in prev) / float(len(prev))) if prev else 0.0
                 if fresh:
@@ -1186,7 +1419,7 @@ def evaluate_recommendations(conn, log=print, bars_for=None, online=True):
                 elif not bars:
                     continue                 # 조회는 됐지만 추천 뒤 거래일이 아직 없다
             elif not bars and not code_last:
-                cur.execute("UPDATE recommendation_history SET status='expired', "
+                cur.execute("UPDATE recommendation_history SET status='expired', hit_stage='expired', "
                             "review_note=?, updated_at=? WHERE id=?",
                             ("추천 뒤 종목 원자료가 수집 대상에서 빠져(관리·거래정지 등) "
                              "가격으로 채점할 수 없었습니다.", _now(), rid))
@@ -1199,71 +1432,168 @@ def evaluate_recommendations(conn, log=print, bars_for=None, online=True):
                                "ORDER BY date DESC LIMIT 20", (code, rec_date)).fetchall()
             base_vol = (sum((v[0] or 0) for v in prev) / float(len(prev))) if prev else 0.0
 
-        hi = lo = None
-        status, days, hit_bar, flip = None, 0, None, 0
-        for i, b in enumerate(bars, 1):
-            _d, o, h, l, _c, _v = b
-            hi = h if hi is None else max(hi, h)
-            lo = l if lo is None else min(lo, l)
-            t = bool(target and h >= target)
-            s = bool(stop and l <= stop)
-            if t and s:                                  # 같은 날 양쪽 터치
-                flip = 1
-                t = abs(o - target) <= abs(o - stop)
-                s = not t
-            if t or s:
-                status = "hit_target" if t else "hit_stop"
-                days, hit_bar = i, b
-                break
-        max_ret = ((hi / rec_price - 1) * 100.0) if (hi is not None and rec_price) else None
-        min_ret = ((lo / rec_price - 1) * 100.0) if (lo is not None and rec_price) else None
+        window = bars[:REC_HORIZON]
+        sc = _scan_stages(window, day_t, swing_t, long_t, stop)
+        # 3차 중장기 — live 추천은 20거래일 뒤에도 이어서 본다
+        if long_t and not sc["hit_long"] and limit > REC_HORIZON:
+            later = _scan_stages(bars[REC_HORIZON:], 0, 0, long_t, None)
+            if later["hit_long"]:
+                sc["hit_long"] = 1
+                sc["long_date"] = later["long_date"]
+                sc["long_idx"] = REC_HORIZON + later["long_idx"]
+
+        flip = sc["flip"]
+        if sc["swing_idx"] and (sc["stop_idx"] is None or sc["swing_idx"] < sc["stop_idx"]):
+            status, res_idx = "hit_target", sc["swing_idx"]
+        elif sc["swing_idx"] and sc["stop_idx"] and sc["swing_idx"] == sc["stop_idx"]:
+            o = sc["stop_bar"][1]
+            first = abs(o - swing_t) <= abs(o - (stop or 0))
+            status = "hit_target" if first else "hit_stop"
+            res_idx = sc["swing_idx"]
+        elif sc["stop_idx"]:
+            status, res_idx = "hit_stop", sc["stop_idx"]
+        else:
+            status, res_idx = None, None
+
         if status is None:
-            if len(bars) < REC_HORIZON:                  # 아직 채점 전 — 진행 상황만 갱신
+            if len(window) < REC_HORIZON:                # 아직 채점 전 — 진행 상황만 갱신
+                hi, lo = sc["hi"], sc["lo"]
+                max_ret = ((hi / rec_price - 1) * 100.0) if (hi is not None and rec_price) else None
+                min_ret = ((lo / rec_price - 1) * 100.0) if (lo is not None and rec_price) else None
+                stage = _stage_name("pending", sc["hit_day"], sc["hit_swing"], sc["hit_long"])
                 note = analyst.rec_review_note({
-                    "status": "pending", "days": len(bars), "max_ret": max_ret,
+                    "status": "pending", "days": len(window), "max_ret": max_ret,
                     "min_ret": min_ret, "rec_price": rec_price,
-                    "target_price": target, "stop_price": stop,
-                    "score": score, "mlp_prob": mlp, "source": source})
+                    "target_price": swing_t, "target_day": day_t,
+                    "target_swing": swing_t, "target_long": long_t,
+                    "hit_day": sc["hit_day"], "hit_swing": sc["hit_swing"],
+                    "hit_long": sc["hit_long"],
+                    "days_day": sc["day_idx"], "days_swing": sc["swing_idx"],
+                    "days_long": sc["long_idx"],
+                    "stop_price": stop, "score": score, "mlp_prob": mlp,
+                    "source": source, "stop_date": (sc["stop_bar"][0] if sc["stop_bar"] else None)})
                 # hold_days도 함께 남겨야 refresh_notes가 '오늘 추천 · 채점 전'으로
                 # 되돌리지 않고 '진행 중 N거래일' 문구를 유지한다
                 cur.execute("UPDATE recommendation_history SET hold_days=?, max_ret=?, min_ret=?, "
+                            "hit_day=?, hit_swing=?, hit_long=?, hit_stage=?, "
+                            "resolved_day_date=?, resolved_swing_date=?, resolved_long_date=?, "
+                            "days_day=?, days_swing=?, days_long=?, stop_date=?, "
                             "review_note=?, updated_at=? WHERE id=?",
-                            (len(bars), max_ret, min_ret, note, _now(), rid))
+                            (len(window), max_ret, min_ret,
+                             sc["hit_day"], sc["hit_swing"], sc["hit_long"], stage,
+                             sc["day_date"], sc["swing_date"], sc["long_date"],
+                             sc["day_idx"], sc["swing_idx"], sc["long_idx"],
+                             (sc["stop_bar"][0] if sc["stop_bar"] else None),
+                             note, _now(), rid))
                 counts["progress"] += 1
                 continue
-            status, days, hit_bar = "expired", REC_HORIZON, bars[-1]
-        final_ret = ((hit_bar[4] / rec_price - 1) * 100.0) if rec_price else None
-        vol_ratio = ((hit_bar[5] / base_vol) if base_vol else None)
+            status, res_idx = "expired", REC_HORIZON
+
+        res_bar = window[res_idx - 1]
+        # 최고·최저는 해결된 날까지의 폭 — 손절 후 반등을 성과로 세지 않는다
+        upto = window[:res_idx]
+        hi = max(b[2] for b in upto)
+        lo = min(b[3] for b in upto)
+        max_ret = ((hi / rec_price - 1) * 100.0) if rec_price else None
+        min_ret = ((lo / rec_price - 1) * 100.0) if rec_price else None
+        final_ret = ((res_bar[4] / rec_price - 1) * 100.0) if rec_price else None
+        vol_ratio = ((res_bar[5] / base_vol) if base_vol else None)
+        stage = _stage_name(status, sc["hit_day"], sc["hit_swing"], sc["hit_long"])
         note = analyst.rec_review_note({
-            "status": status, "days": days, "max_ret": max_ret, "min_ret": min_ret,
+            "status": status, "days": res_idx, "max_ret": max_ret, "min_ret": min_ret,
             "final_ret": final_ret, "rec_price": rec_price,
-            "target_price": target, "stop_price": stop, "score": score,
-            "mlp_prob": mlp, "vol_ratio": vol_ratio, "flip_day": flip,
-            "source": source})
+            "target_price": swing_t, "target_day": day_t,
+            "target_swing": swing_t, "target_long": long_t,
+            "hit_day": sc["hit_day"], "hit_swing": sc["hit_swing"],
+            "hit_long": sc["hit_long"],
+            "days_day": sc["day_idx"], "days_swing": sc["swing_idx"],
+            "days_long": sc["long_idx"],
+            "stop_price": stop, "score": score, "mlp_prob": mlp,
+            "vol_ratio": vol_ratio, "flip_day": flip, "source": source,
+            "stop_date": (sc["stop_bar"][0] if sc["stop_bar"] else None)})
         cur.execute("UPDATE recommendation_history SET status=?, resolved_date=?, "
                     "hold_days=?, max_ret=?, min_ret=?, final_ret=?, vol_ratio=?, "
-                    "flip_day=?, review_note=?, updated_at=? WHERE id=?",
-                    (status, hit_bar[0], days, max_ret, min_ret, final_ret, vol_ratio,
-                     flip, note, _now(), rid))
+                    "flip_day=?, hit_day=?, hit_swing=?, hit_long=?, hit_stage=?, "
+                    "resolved_day_date=?, resolved_swing_date=?, resolved_long_date=?, "
+                    "days_day=?, days_swing=?, days_long=?, stop_date=?, "
+                    "review_note=?, updated_at=? WHERE id=?",
+                    (status, res_bar[0], res_idx, max_ret, min_ret, final_ret, vol_ratio,
+                     flip, sc["hit_day"], sc["hit_swing"], sc["hit_long"], stage,
+                     sc["day_date"], sc["swing_date"], sc["long_date"],
+                     sc["day_idx"], sc["swing_idx"], sc["long_idx"],
+                     (sc["stop_bar"][0] if sc["stop_bar"] else None),
+                     note, _now(), rid))
         counts[status] += 1
+        counts["hit_day"] += sc["hit_day"]
+        counts["hit_swing"] += sc["hit_swing"]
+        counts["hit_long"] += sc["hit_long"]
+
+    # 3차 중장기 추적 — 이미 해결된 Top Pick 중 3차 미달성 건을 60거래일까지 이어서 본다
+    watched = _watch_long_targets(conn, bars_for=bars_for, online=online)
     refresh_notes(conn)
     conn.commit()
     if log and (counts["hit_target"] or counts["hit_stop"] or counts["expired"]):
-        log("    추천 채점: 목표 달성 %d · 손절 이탈 %d · 기간 만료 %d (진행 중 %d)" % (
-            counts["hit_target"], counts["hit_stop"], counts["expired"],
-            counts["progress"]))
+        log("    추천 채점: 2차 달성 %d · 손절 이탈 %d · 기간 만료 %d (진행 중 %d) · "
+            "1차 단타 %d · 3차 중장기 %d · 3차 추적 %d" % (
+                counts["hit_target"], counts["hit_stop"], counts["expired"],
+                counts["progress"], counts["hit_day"], counts["hit_long"], watched))
     return counts
+
+
+def _watch_long_targets(conn, bars_for=None, online=True):
+    """해결된 Top Pick(live) 중 3차 목표에 아직 못 닿은 건을 이후 일봉으로 계속 본다."""
+    cur = conn.cursor()
+    try:
+        days = [r[0] for r in cur.execute(
+            "SELECT DISTINCT date FROM bars ORDER BY date DESC LIMIT ?",
+            (LONG_HORIZON,)).fetchall()]
+    except sqlite3.Error:
+        return 0
+    if not days:
+        return 0
+    cutoff = days[-1]
+    rows = cur.execute(
+        "SELECT id,rec_date,code,target_long,stop_price,hit_stage,status "
+        "FROM recommendation_history "
+        "WHERE source='live' AND COALESCE(hit_long,0)=0 AND COALESCE(target_long,0)>0 "
+        "AND status<>'pending' AND rec_date>=? ORDER BY rec_date", (cutoff,)).fetchall()
+    n = 0
+    for rid, rec_date, code, long_t, stop, stage, status in rows:
+        bars = cur.execute("SELECT date,open,high,low,close,volume FROM bars "
+                           "WHERE code=? AND date>? ORDER BY date LIMIT ?",
+                           (code, rec_date, LONG_HORIZON)).fetchall()
+        if not bars and bars_for is not None:
+            bars = bars_for(code)
+            if bars:
+                bars = [b for b in bars if b[0] > rec_date][:LONG_HORIZON]
+        if not bars:
+            continue
+        sc = _scan_stages(bars, 0, 0, long_t, stop)
+        if not sc["hit_long"]:
+            continue
+        new_stage = _stage_name(status, 1 if stage in ("day", "swing", "long") else 0,
+                                1 if stage in ("swing", "long") else 0, 1)
+        cur.execute("UPDATE recommendation_history SET hit_long=1, hit_stage=?, "
+                    "resolved_long_date=?, days_long=?, updated_at=? WHERE id=?",
+                    (new_stage, sc["long_date"], sc["long_idx"], _now(), rid))
+        n += 1
+    return n
 
 
 def refresh_notes(conn):
     """저장된 채점 사실만으로 복기 코멘트를 다시 만든다(문장 개선·시뮬 문구 통일용)."""
     cur = conn.cursor()
-    rows = cur.execute("SELECT id,status,rec_price,target_price,stop_price,score,mlp_prob,"
-                       "hold_days,max_ret,min_ret,final_ret,vol_ratio,flip_day,source,"
-                       "code,rec_date,resolved_date FROM recommendation_history").fetchall()
+    rows = cur.execute(
+        "SELECT id,status,rec_price,target_price,stop_price,score,mlp_prob,"
+        "hold_days,max_ret,min_ret,final_ret,vol_ratio,flip_day,source,"
+        "code,rec_date,resolved_date,target_day,target_swing,target_long,"
+        "hit_day,hit_swing,hit_long,days_day,days_swing,days_long,stop_date "
+        "FROM recommendation_history").fetchall()
     n = 0
     for (rid, status, rec_price, target, stop, score, mlp, days,
-         mx, mn, fn, vr, flip, source, code, rec_date, resolved) in rows:
+         mx, mn, fn, vr, flip, source, code, rec_date, resolved,
+         day_t, swing_t, long_t, hd, hs, hl, d_day, d_swing, d_long,
+         stop_date) in rows:
         if status == "expired" and fn is None and mx is None:
             continue                    # 원자료가 사라져 채점할 수 없었던 건은 기존 문구 유지
         if vr is None and resolved and status != "pending":
@@ -1273,8 +1603,12 @@ def refresh_notes(conn):
         note = analyst.rec_review_note({
             "status": status, "days": days or 0, "max_ret": mx, "min_ret": mn,
             "final_ret": fn, "rec_price": rec_price, "target_price": target,
+            "target_day": day_t, "target_swing": swing_t, "target_long": long_t,
+            "hit_day": hd, "hit_swing": hs, "hit_long": hl,
+            "days_day": d_day, "days_swing": d_swing, "days_long": d_long,
             "stop_price": stop, "score": score, "mlp_prob": mlp,
-            "vol_ratio": vr, "flip_day": flip, "source": source})
+            "vol_ratio": vr, "flip_day": flip, "source": source,
+            "stop_date": stop_date})
         cur.execute("UPDATE recommendation_history SET review_note=? WHERE id=?", (note, rid))
         n += 1
     return n
@@ -1347,17 +1681,23 @@ def seed_simulated_recommendations(conn, log=print):
             sc = a.get("scenario") or {}
             if not sc.get("target1") or not sc.get("stop"):
                 continue
-            scored.append((a["score"], code, name, a["price"], sc))
+            st = analyst.stage_targets(a)
+            if not st:
+                continue
+            scored.append((a["score"], code, name, a["price"], sc, st))
         scored.sort(key=lambda x: (-x[0], x[1]))
         now = _now()
-        for score, code, name, price, sc in scored[:REC_TOP]:
+        for score, code, name, price, sc, st in scored[:REC_TOP]:
             cur.execute(
                 "INSERT OR IGNORE INTO recommendation_history(rec_date,code,name,rec_price,"
                 "buy_low,buy_high,target_price,stop_price,score,mlp_prob,status,source,"
-                "created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,NULL,'pending','sim',?,?)",
+                "target_day,target_swing,target_long,hit_day,hit_swing,hit_long,hit_stage,"
+                "created_at,updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,NULL,'pending','sim',?,?,?,0,0,0,'pending',?,?)",
                 (rec_date, code, name, int(price or 0), int(sc.get("buy_lo") or 0),
-                 int(sc.get("buy_hi") or 0), int(sc["target1"]), int(sc["stop"]),
-                 int(score or 0), now, now))
+                 int(sc.get("buy_hi") or 0), st["target_swing"], int(sc["stop"]),
+                 int(score or 0), st["target_day"], st["target_swing"], st["target_long"],
+                 now, now))
             total += cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
         conn.commit()
         if log:

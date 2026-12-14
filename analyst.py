@@ -3529,6 +3529,43 @@ def compute_targets_and_note(a):
     }
 
 
+def stage_targets(a):
+    """추천 이력에 남길 3단 목표가 — 1차 당일 단타 · 2차 스윙 · 3차 중장기.
+
+    · 1차 target_day   : compute_day_target()의 당일 목표(현재가 +2.0~4.5%)
+    · 2차 target_swing : 시나리오 target1(기존 target_price와 같다 — 적중률 호환)
+    · 3차 target_long  : compute_targets_and_note()의 중장기 목표(3~6개월+)
+    세 값은 항상 단타 < 스윙 < 중장기 순서가 되게 맞춘다(단계 채점이 뒤집히지 않게).
+    저장된 리포트(dict a)만 쓰므로 라이브 분석·DB 재계산 모두 같은 규칙을 쓴다.
+    """
+    a = a or {}
+    try:
+        close = float(a.get("price") or 0)
+    except (TypeError, ValueError):
+        close = 0.0
+    if close <= 0:
+        return {}
+    sc = a.get("scenario") or {}
+
+    def iv(v):
+        try:
+            return int(round(float(v)))
+        except (TypeError, ValueError):
+            return 0
+
+    swing = iv(sc.get("target1")) or iv(close * 1.05)
+    ct = compute_targets_and_note(a)
+    day = iv((ct.get("day_target") or {}).get("price")) or iv(close * 1.03)
+    long_t = iv((ct.get("mid_target") or {}).get("price")) or iv(max(swing * 1.06, close * 1.12))
+    if day >= swing:
+        day = max(iv(close * 1.005), iv(swing * 0.985))
+    if day <= close:
+        day = iv(close * 1.01)
+    if long_t <= swing:
+        long_t = iv(swing * 1.06)
+    return {"target_day": day, "target_swing": swing, "target_long": long_t}
+
+
 def _setup_scores(a):
     """pick_fields용: [바닥 반등, 상승 직전, 돌파, 눌림목] 점수."""
     sc = (a.get("setups") or {}).get("scores") or {}
@@ -3564,11 +3601,14 @@ def _r_pct(v):
 
 
 def rec_review_note(r):
-    """목표가·손절가 도달 채점 결과를 '왜 그렇게 됐는지' 복기 코멘트로 만든다.
+    """3단계(1차 단타·2차 스윙·3차 중장기) 목표 달성 결과를 복기 코멘트로 만든다.
 
     r: status(pending/hit_target/hit_stop/expired), days(경과 거래일),
-       max_ret·min_ret·final_ret(추천 당시 종가 대비 %), rec_price, target_price,
-       stop_price, score, mlp_prob, vol_ratio(해당일 거래량 / 20일 평균), flip_day
+       max_ret·min_ret·final_ret(추천 당시 종가 대비 %), rec_price,
+       target_price(2차 스윙과 호환), target_day·target_swing·target_long,
+       hit_day·hit_swing·hit_long, days_day·days_swing·days_long(각 단계 도달 거래일),
+       stop_date(손절가를 건드린 날), stop_price, score, mlp_prob,
+       vol_ratio(해당일 거래량 / 20일 평균), flip_day
     """
     st = r.get("status") or "pending"
     days = int(r.get("days") or 0)
@@ -3580,6 +3620,34 @@ def rec_review_note(r):
     if sim:                                   # 재현 점수는 실전 종합점수와 척도가 달라 인용하지 않는다
         score, mlp = None, None
 
+    def m(v):
+        """가격 표기 — 6,920원처럼 자릿수 구분."""
+        if v in (None, "", 0, "0"):
+            return "-"
+        try:
+            return format(int(round(float(v))), ",")
+        except (TypeError, ValueError):
+            return str(v)
+
+    def step(v, word="터치"):
+        """단계 도달 표기 — '다음 거래일 터치' / '3거래일 만에 터치' / '터치'."""
+        try:
+            n = int(v)
+        except (TypeError, ValueError):
+            return " " + word
+        if n <= 1:
+            return " 다음 거래일 " + word
+        return " %d거래일 만에 %s" % (n, word)
+
+    day_t = r.get("target_day")
+    swing_t = r.get("target_swing") or tgt
+    long_t = r.get("target_long")
+    hd = int(r.get("hit_day") or 0)
+    hs = int(r.get("hit_swing") or 0)
+    hl = int(r.get("hit_long") or 0)
+    dd, ds, dl = r.get("days_day"), r.get("days_swing"), r.get("days_long")
+    stop_date = r.get("stop_date")
+
     # 목표가까지의 필요 상승폭 대비 실제 최고 상승폭(0~1) — 만료 복기용
     gap = None
     if mx is not None and tgt and rec_price:
@@ -3588,23 +3656,76 @@ def rec_review_note(r):
             gap = max(0.0, min(1.0, mx / need))
 
     bits = []
-    if st == "hit_target":
-        bits.append("추천 후 %d거래일 만에 장중 %s까지 올라 목표가 %s원을 터치했습니다." % (
-            days, _r_pct(mx), format(int(tgt), ",") if tgt else "-"))
+    if hl:                                      # 3차 중장기까지 도달
+        seq = []
+        if hd:
+            seq.append("1차 단타 %s원%s" % (m(day_t), step(dd)))
+        if hs:
+            seq.append("2차 스윙 %s원%s" % (m(swing_t), step(ds, "달성")))
+        seq.append("3차 중장기 %s원%s" % (m(long_t), step(dl, "도달")))
+        if hd:
+            bits.append("세 단계 목표를 차례로 넘었습니다 — " + " → ".join(seq) + ".")
+        else:
+            bits.append("1차 단타는 당일 닿지 못했지만 " + " → ".join(seq) + ".")
+    elif hs:                                    # 2차 스윙까지 도달, 3차는 미달
+        if hd:
+            bits.append("1차 단타 %s원%s 뒤 2차 스윙 %s원%s." % (
+                m(day_t), step(dd), m(swing_t), step(ds, "달성")))
+        else:
+            bits.append("1차 단타 %s원은 당일 닿지 못했지만 2차 스윙 %s원%s." % (
+                m(day_t), m(swing_t), step(ds, "달성")))
+        if st == "hit_stop":
+            bits.append("다만 2차 목표와 같은 날 손절가도 건드려 시가에서 가까운 쪽을 먼저 닿은 것으로 처리했습니다.")
+        elif stop_date:
+            bits.append("이후 조정에서 잔량은 손절가 %s원까지 밀렸습니다(분할 익절 후 잔량 정리)." % m(stp))
+        else:
+            bits.append("3차 중장기 %s원에는 닿지 못했습니다." % m(long_t))
+    elif hd:                                    # 1차 단타만 달성
+        if st == "expired":
+            bits.append("1차 단타 %s원%s, 이후 조정으로 2차 스윙 %s원에는 닿지 못하고 %d거래일 만료." % (
+                m(day_t), step(dd), m(swing_t), days))
+        elif st == "hit_stop":
+            bits.append("1차 단타 %s원%s 뒤 조정이 이어져 2차 스윙 %s원 도달 전에 손절가 %s원을 이탈했습니다(종료 %s)." % (
+                m(day_t), step(dd), m(swing_t), m(stp), _r_pct(fn)))
+        else:
+            bits.append("1차 단타 %s원%s — 2차 스윙 %s원 채점 중." % (m(day_t), step(dd), m(swing_t)))
+    elif st == "hit_stop":                      # 아무 단계도 못 가고 손절
+        bits.append("1차 단타 %s원에도 닿지 못한 채 %d거래일 만에 %s까지 밀리며 손절가 %s원을 이탈했습니다.%s" % (
+            m(day_t), days, _r_pct(mn), m(stp),
+            (" 종료 수익률 %s." % _r_pct(fn)) if fn is not None else ""))
+    elif st == "expired":                       # 20거래일 만료
+        bits.append("1차 단타 %s원·2차 스윙 %s원 어느 쪽도 닿지 못하고 %d거래일 만료. 최고 %s · 최저 %s · 종료 %s." % (
+            m(day_t), m(swing_t), days, _r_pct(mx), _r_pct(mn), _r_pct(fn)))
+        if gap is not None and gap >= 0.7:
+            bits.append("2차 목표의 %d%%까지 갔다가 되돌린 구간이라 분할 익절 라인을 낮출 만했습니다." % int(round(gap * 100)))
+        elif gap is not None and gap <= 0.3:
+            bits.append("2차 목표까지의 3분의 1도 못 가 힘이 없던 자리 — 추세 확인 없이 들어가면 오래 기다리게 되는 구간입니다.")
+    else:                                       # 진행 중
+        if days <= 0:
+            bits.append("오늘 추천으로 아직 채점 전입니다(1차 %s원 · 2차 %s원 · 3차 %s원)." % (
+                m(day_t), m(swing_t), m(long_t)))
+        else:
+            bits.append("진행 중 — %d거래일 경과, 최고 %s · 최저 %s." % (days, _r_pct(mx), _r_pct(mn)))
+            if hd:
+                bits.append("1차 단타 %s원%s, 2차 스윙 %s원·3차 중장기 %s원 채점 중." % (
+                    m(day_t), step(dd), m(swing_t), m(long_t)))
+            else:
+                bits.append("1차 단타 %s원·2차 스윙 %s원 모두 아직 미달성(손절 %s원)." % (
+                    m(day_t), m(swing_t), m(stp)))
+
+    # 수급·거래량·신경망 코멘트 — 단계와 무관한 보조 설명
+    if hd or hs or hl:
         if vr is not None and vr >= 1.4:
             bits.append("터치 당일 거래량이 20일 평균의 %.1f배로 수급이 붙었습니다." % vr)
         elif vr is not None and vr <= 0.75:
             bits.append("다만 터치 당일 거래량은 20일 평균의 %.1f배로 적어 힘이 약한 상승이었습니다." % vr)
-        if mn is not None and mn <= -4.0:
-            bits.append("도중 %s까지 밀렸다가 회복한 변동성 구간이었습니다." % _r_pct(mn))
-        if mlp is not None and mlp >= 58:
-            bits.append("신경망 확률 %d%%도 방향이 맞았습니다." % int(mlp))
-        elif mlp is not None and mlp <= 45:
-            bits.append("신경망 확률은 %d%%로 낮았지만 결과는 좋았던 사례라 함께 학습합니다." % int(mlp))
-    elif st == "hit_stop":
-        bits.append("추천 후 %d거래일 만에 %s까지 밀리며 손절가 %s원을 이탈했습니다.%s" % (
-            days, _r_pct(mn), format(int(stp), ",") if stp else "-",
-            (" 종료 수익률 %s." % _r_pct(fn)) if fn is not None else ""))
+    if (hd or hs or hl) and mn is not None and mn <= -4.0:
+        bits.append("도중 %s까지 밀렸다가 회복한 변동성 구간이었습니다." % _r_pct(mn))
+    if mlp is not None and (hd or hs or hl) and mlp >= 58:
+        bits.append("신경망 확률 %d%%도 방향이 맞았습니다." % int(mlp))
+    elif mlp is not None and (hd or hs or hl) and mlp <= 45:
+        bits.append("신경망 확률은 %d%%로 낮았지만 결과는 좋았던 사례라 함께 학습합니다." % int(mlp))
+    if st == "hit_stop" and not (hd or hs or hl):
         if vr is not None and vr >= 1.4:
             bits.append("이탈 당일 거래량이 20일 평균의 %.1f배로 매물이 쏟아졌습니다." % vr)
         if score is not None and score >= 66:
@@ -3613,22 +3734,7 @@ def rec_review_note(r):
             bits.append("신경망이 %d%% 상승을 봤지만 빗나갔습니다 — 가중치를 키워 다시 학습하는 사례입니다." % int(mlp))
         elif not sim:
             bits.append("애초에 추천 신호가 약했던 자리(점수 %s)였습니다." % (score if score is not None else "-"))
-    elif st == "expired":
-        bits.append("%d거래일 동안 목표가·손절가 어느 쪽도 닿지 않아 만료됐습니다. 최고 %s · 최저 %s · 종료 %s." % (
-            days, _r_pct(mx), _r_pct(mn), _r_pct(fn)))
-        if gap is not None and gap >= 0.7:
-            bits.append("목표가의 %d%%까지 갔다가 되돌린 구간이라 분할 익절 라인을 낮출 만했습니다." % int(round(gap * 100)))
-        elif gap is not None and gap <= 0.3:
-            bits.append("목표가까지의 3분의 1도 못 가 힘이 없던 자리 — 추세 확인 없이 들어가면 오래 기다리게 되는 구간입니다.")
-    else:
-        if days <= 0:
-            bits.append("오늘 추천으로 아직 채점 전입니다(목표 %s원 · 손절 %s원)." % (
-                format(int(tgt), ",") if tgt else "-", format(int(stp), ",") if stp else "-"))
-        else:
-            bits.append("진행 중 — %d거래일 경과, 최고 %s · 최저 %s(목표 %s원 · 손절 %s원)." % (
-                days, _r_pct(mx), _r_pct(mn),
-                format(int(tgt), ",") if tgt else "-", format(int(stp), ",") if stp else "-"))
-    if r.get("flip_day"):
+    if r.get("flip_day") and not (hs and st == "hit_stop"):
         bits.append("목표가와 손절가를 같은 날 건드려 시가에서 가까운 쪽을 먼저 닿은 것으로 처리했습니다.")
     if sim:
         bits.append("과거 일봉으로 재현한 시뮬레이션 사례입니다(당시 펀더멘털·뉴스·수급 미반영).")

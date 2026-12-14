@@ -48,6 +48,10 @@ import time
 META_KEY = "mlp_model"
 VERSION = 5
 REPLAY_WEIGHT = 3.0     # 채점이 끝난 실전 추천(목표 달성·손절 이탈) 표본의 학습 가중치
+# 3단계 목표(1차 단타 D+1 · 2차 스윙 D+5 · 3차 중장기 D+10) 달성 표본은 그 구간을 더 무겁게
+# 학습한다 — 신경망이 실제로 맞힌 단계의 확률을 키우고, 못 닿은 단계는 실패 사례로 남긴다.
+STAGE_BOOST = {"day": 1.30, "swing": 1.30, "long": 1.40}
+STAGE_MID = 1.10        # 단계 사이(D+3)에 걸치는 보정
 
 # (키, 화면 표기) — 순서가 곧 입력 차원 순서다. 학습·추론이 같은 순서를 쓴다.
 FEATURES = (
@@ -525,17 +529,44 @@ def build_dataset(conn, log=None):
     return X, y_up, y_ret, dates, d_codes, used, seq
 
 
-def replay_weight_map(conn):
-    """채점이 끝난 실전 추천(목표 달성·손절 이탈)의 (종목, 추천일) → 학습 가중치.
+def stage_weight_map(conn):
+    """채점이 끝난 추천의 (종목, 추천일) → 구간별(D+1·D+3·D+5·D+10) 학습 가중치.
 
-    성공·실패 모두 3배로 키워, 신경망이 실제로 낸 추천 결과를 우선 복기하게 한다.
+    성공·실패 모두 3배로 키우고, 3단계 목표를 실제로 달성한 구간은
+    STAGE_BOOST만큼 더 무겁게 학습한다(1차 단타→D+1, 2차 스윙→D+5, 3차 중장기→D+10).
+    전 종목 복기(universe)는 성공·실패만 같은 비중으로 쓰고, 만료는 싣지 않는다.
+    반환: ({(code, rec_date): [w_d1, w_d3, w_d5, w_d10]}, 단계별 표본 수)
     """
+    base = [REPLAY_WEIGHT] * N_H
     try:
-        rows = conn.execute("SELECT code, rec_date FROM recommendation_history "
-                            "WHERE status IN ('hit_target','hit_stop')").fetchall()
+        rows = conn.execute(
+            "SELECT code, rec_date, status, hit_day, hit_swing, hit_long "
+            "FROM recommendation_history WHERE status IN ('hit_target','hit_stop') "
+            "OR (status='expired' AND source<>'universe')").fetchall()
     except Exception:                                       # noqa: BLE001 (구버전 DB)
-        return {}
-    return {(r[0], r[1]): REPLAY_WEIGHT for r in rows if r[0] and r[1]}
+        return {}, {}
+    out, st = {}, {"n": 0, "day": 0, "swing": 0, "long": 0, "stop": 0}
+    for code, rd, status, hd, hs, hl in rows:
+        if not code or not rd:
+            continue
+        hd, hs, hl = int(hd or 0), int(hs or 0), int(hl or 0)
+        w = list(base)
+        if hd:
+            w[0] *= STAGE_BOOST["day"]
+            w[1] *= STAGE_MID
+        if hs:
+            w[1] *= STAGE_MID
+            w[2] *= STAGE_BOOST["swing"]
+        if hl:
+            w[3] *= STAGE_BOOST["long"]
+        out[(code, rd)] = w
+        st["n"] += 1
+        st["day"] += hd
+        st["swing"] += hs
+        st["long"] += hl
+        if status == "hit_stop":
+            st["stop"] += 1
+    return out, st
 
 
 # ------------------------------------------------------------------ 신경망
@@ -584,9 +615,16 @@ def _losses(P, X, y_up, y_ret, idx=None, w=None):
         bce = float(np.mean(bce_i))
         mse = float(np.mean(mse_i))
     else:
-        ws = float(np.sum(w)) or 1.0
-        bce = float(np.sum(bce_i * w[:, None]) / ws)
-        mse = float(np.sum(mse_i * w[:, None]) / ws)
+        w = np.asarray(w, dtype=float)
+        if w.ndim == 1:                         # 표본 가중치(모든 구간에 같은 무게)
+            ws = float(np.sum(w)) or 1.0
+            bce = float(np.sum(bce_i * w[:, None]) / ws)
+            mse = float(np.sum(mse_i * w[:, None]) / ws)
+        else:                                   # 구간별 가중치(n, 4) — 구간마다 따로 정규화
+            ws = w.sum(axis=0)
+            ws[ws <= 0] = 1.0
+            bce = float(np.mean(np.sum(bce_i * w, axis=0) / ws))
+            mse = float(np.mean(np.sum(mse_i * w, axis=0) / ws))
     l2 = WD * (float(np.sum(P["W1"] ** 2)) + float(np.sum(P["W2"] ** 2))
                + float(np.sum(P["W3"] ** 2)))
     return bce + W_RET * mse + l2, bce, mse, p, z3[:, N_H:] * RET_SCALE
@@ -597,11 +635,17 @@ def _grads(P, X, y_up, y_ret, w=None):
     n = len(X)
     if w is None:
         w = np.ones(n)
-    ws = float(np.sum(w)) or 1.0
+    w = np.asarray(w, dtype=float)
+    if w.ndim == 1:                             # 표본 가중치 → 모든 구간에 같은 무게
+        ws = float(np.sum(w)) or 1.0
+        wc = np.repeat((w / ws)[:, None], N_H, axis=1)
+    else:                                       # 구간별 가중치 — 구간마다 따로 정규화
+        ws = w.sum(axis=0)
+        ws[ws <= 0] = 1.0
+        wc = w / ws[None, :]
     z1, a1, z2, a2, z3 = _forward(P, X)
     p = _sigmoid(z3[:, :N_H])
     dz3 = np.empty_like(z3)
-    wc = (w / ws)[:, None]
     dz3[:, :N_H] = (p - y_up) * wc
     dz3[:, N_H:] = W_RET * 2.0 * (z3[:, N_H:] - y_ret / RET_SCALE) * wc
     G = {}
@@ -761,9 +805,16 @@ def _cnn_losses(P, X, y_up, y_ret, w=None, drop=None):
         bce = float(np.mean(bce_i))
         mse = float(np.mean(mse_i))
     else:
-        ws = float(np.sum(w)) or 1.0
-        bce = float(np.sum(bce_i * w[:, None]) / ws)
-        mse = float(np.sum(mse_i * w[:, None]) / ws)
+        w = np.asarray(w, dtype=float)
+        if w.ndim == 1:                         # 표본 가중치(모든 구간에 같은 무게)
+            ws = float(np.sum(w)) or 1.0
+            bce = float(np.sum(bce_i * w[:, None]) / ws)
+            mse = float(np.sum(mse_i * w[:, None]) / ws)
+        else:                                   # 구간별 가중치(n, 4) — 구간마다 따로 정규화
+            ws = w.sum(axis=0)
+            ws[ws <= 0] = 1.0
+            bce = float(np.mean(np.sum(bce_i * w, axis=0) / ws))
+            mse = float(np.mean(np.sum(mse_i * w, axis=0) / ws))
     l2 = CNN_WD * (float(np.sum(P["K"] ** 2)) + float(np.sum(P["D"] ** 2))
                    + float(np.sum(P["O"] ** 2)))
     return bce + W_RET * mse + l2
@@ -985,11 +1036,15 @@ def train_from_db(conn, epochs=EPOCHS, log=None):
         say("    MLP 학습 건너뜀: 표본 부족")
         return None
 
-    # 오답 복기 — 채점이 끝난 실전 추천(목표 달성·손절 이탈) 표본을 3배 가중
-    wmap = replay_weight_map(conn)
+    # 오답 복기 — 채점이 끝난 실전 추천 표본을 3배 가중하고,
+    # 3단계 목표(1차 단타·2차 스윙·3차 중장기)를 맞힌 구간은 그 구간을 더 무겁게 학습한다
+    wmap, stage_stats = stage_weight_map(conn)
     if wmap:
-        w = np.array([wmap.get((c, d), 1.0) for c, d in zip(d_codes, dates)], dtype=float)
+        wm = np.array([wmap.get((c, d), [1.0] * N_H)
+                       for c, d in zip(d_codes, dates)], dtype=float)
+        w = wm.max(axis=1)                      # CNN은 표본 단위 가중치만 쓴다
     else:
+        wm = np.ones((len(X), N_H), dtype=float)
         w = np.ones(len(X), dtype=float)
 
     # 시계열 분할 — 과거 80% 학습 / 최근 20% 검증(날짜 경계로 잘라 미래 정보 누출 방지)
@@ -998,6 +1053,7 @@ def train_from_db(conn, epochs=EPOCHS, log=None):
     is_tr = np.array([d < cut for d in dates])
     Xtr, ytr = X[is_tr], y_up[is_tr]
     rtr, wtr = y_ret[is_tr], w[is_tr]
+    wmtr = wm[is_tr]                            # MLP는 구간별(n, 4) 가중치로 학습한다
     Xv, yv = X[~is_tr], y_up[~is_tr]
     rv = y_ret[~is_tr]
     n_replay = int((w > 1.0).sum())
@@ -1028,7 +1084,7 @@ def train_from_db(conn, epochs=EPOCHS, log=None):
         order = rng.permutation(len(Xtr))
         for s in range(0, len(Xtr), BATCH):
             ix = order[s:s + BATCH]
-            G = _grads(P, Xtr[ix], ytr[ix], rtr[ix], wtr[ix])
+            G = _grads(P, Xtr[ix], ytr[ix], rtr[ix], wmtr[ix])
             step += 1
             for k in P:
                 M[k] = 0.9 * M[k] + 0.1 * G[k]
@@ -1036,7 +1092,7 @@ def train_from_db(conn, epochs=EPOCHS, log=None):
                 mh = M[k] / (1.0 - 0.9 ** step)
                 vh = Vv[k] / (1.0 - 0.999 ** step)
                 P[k] -= LR * mh / (np.sqrt(vh) + 1e-8)
-        tr_loss = _losses(P, Xtr, ytr, rtr, w=wtr)[0]
+        tr_loss = _losses(P, Xtr, ytr, rtr, w=wmtr)[0]
         va_loss = _losses(P, Xv, yv, rv)[0]      # 조기 종료는 가중 없는 검증 손실로
         if loss0 is None:
             loss0 = tr_loss
@@ -1105,9 +1161,11 @@ def train_from_db(conn, epochs=EPOCHS, log=None):
                  "end": round(end_loss, 4),
                  "history": hist[::5][:24]},
         "importance": imp,
-        # 오답 복기: 채점이 끝난 실전 추천 표본을 이만큼 3배 가중으로 다시 학습
+        # 오답 복기: 채점이 끝난 실전 추천 표본을 3배 가중으로 다시 학습하고,
+        # 3단계 목표를 맞힌 구간(1차 D+1 · 2차 D+5 · 3차 D+10)은 그 구간을 더 무겁게 본다
         "rec": {"n": int(n_replay), "w": REPLAY_WEIGHT,
-                "cases": len(wmap), "map": ["%s|%s" % k for k in sorted(wmap)][:60]},
+                "cases": len(wmap), "map": ["%s|%s" % k for k in sorted(wmap)][:60],
+                "stages": stage_stats, "boost": dict(STAGE_BOOST)},
         "cnn": cnn_model,          # 1D CNN(차트 모양) + AUC 안전장치 결과
         "trained_at": time.strftime("%Y-%m-%d %H:%M"),
         "secs": round(time.time() - t0, 1),
