@@ -1192,7 +1192,7 @@
   <div class="hd-in">
     <div class="brand">
       <h1><span class="mark"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 15.5l4.6-4.6 3.4 2.6L20 6"/><path d="M20 11V6h-5"/></svg></span><span class="ttl">나만의 주식 애널리스트</span></h1>
-      <div class="asof"><span>기준일</span><b id="asof">-</b><span id="cnt"></span></div>
+      <div class="asof"><span>기준일</span><b id="asof">-</b><span id="cnt"></span><span id="refreshed"></span></div>
       <button class="themebtn" id="themebtn" type="button" aria-label="다크 모드로 보기"></button>
     </div>
 
@@ -1371,6 +1371,8 @@
     $("asof").textContent=(state.load&&state.load.trade_date)||"-";
     $("foot-date").textContent=(state.load&&state.load.trade_date)||"-";
     $("cnt").textContent=(state.load&&state.load.count?state.load.count+"종목":"");
+    var bt=(state.load&&state.load.built_at)||"";
+    if($("refreshed")) $("refreshed").textContent=bt?(" · 갱신 "+bt.slice(5,16)):"";
     renderGlobalDetail();
     var gd=$("gdet"); if(gd) gd.hidden=!state.gopen;
   }

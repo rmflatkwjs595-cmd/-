@@ -1686,6 +1686,7 @@ def load():
             mlp_info=mlp_summary(conn),
             rec_stats=rec_stats(conn),
             count=len(items),
+            built_at=meta(conn, "built_at", ""),
         )
     finally:
         conn.close()
