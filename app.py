@@ -1482,8 +1482,20 @@ def _auto_refresh_worker(reason, started):
 def api_sync():
     """GitHub에 올라간 최신 DB 강제 동기화."""
     try:
-        import urllib.request
-        gh_url = "https://raw.githubusercontent.com/rmflatkwjs595-cmd/-/main/analyst.db"
+        import urllib.request, time, json as _json
+        gh_url = f"https://raw.githubusercontent.com/rmflatkwjs595-cmd/-/main/analyst.db?t={int(time.time())}"
+        try:
+            ref_req = urllib.request.Request(
+                "https://api.github.com/repos/rmflatkwjs595-cmd/-/commits/main",
+                headers={"User-Agent": "Mozilla/5.0", "Accept": "application/vnd.github.v3+json"},
+            )
+            with urllib.request.urlopen(ref_req, timeout=8) as r_ref:
+                if r_ref.status == 200:
+                    sha = _json.loads(r_ref.read().decode("utf-8")).get("sha")
+                    if sha:
+                        gh_url = f"https://raw.githubusercontent.com/rmflatkwjs595-cmd/-/{sha}/analyst.db"
+        except Exception:
+            pass
         req = urllib.request.Request(gh_url, headers={"User-Agent": "Mozilla/5.0"})
         with urllib.request.urlopen(req, timeout=20) as resp:
             if resp.status == 200:
