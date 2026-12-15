@@ -412,13 +412,26 @@ def collect_universe(sess, log=print, skip=None):
                     continue
                 rank += 1
                 got += 1
+                base_price = analyst.to_float(row.get("closePrice"))
+                base_chg = analyst.to_float(row.get("fluctuationsRatio"), 0.0)
+                over = row.get("overMarketPriceInfo") or {}
+                over_price = analyst.to_float(over.get("overPriceRaw") or over.get("overPrice"))
+                over_date = str(over.get("localTradedAt") or "")[:10]
+                use_over = (
+                    row.get("marketStatus") != "OPEN"
+                    and over.get("overMarketStatus") == "OPEN"
+                    and over_price
+                    and len(over_date) == 10
+                )
                 found.append({
                     "code": row["itemCode"],
                     "name": row.get("stockName") or row["itemCode"],
                     "market": "코스피" if market == "KOSPI" else "코스닥",
                     "rank": rank,
-                    "price": analyst.to_float(row.get("closePrice")),
-                    "change_pct": analyst.to_float(row.get("fluctuationsRatio"), 0.0),
+                    "price": over_price if use_over else base_price,
+                    "change_pct": analyst.to_float(over.get("fluctuationsRatio"), base_chg) if use_over else base_chg,
+                    "over_date": over_date if use_over else None,
+                    "over_session": over.get("tradingSessionType") if use_over else None,
                     "volume": analyst.to_float(row.get("accumulatedTradingVolumeRaw")
                                                or row.get("accumulatedTradingVolume"), 0),
                     "trading_value": analyst.to_float(row.get("accumulatedTradingValueRaw")
@@ -779,6 +792,22 @@ def collect_stock(sess, item, log=print, min_bars=60):
     bars = get_chart(sess, code, 500, "day")
     if len(bars) < max(5, int(min_bars or 60)):
         return {"item": item, "error": "no bars"}
+    over_date = item.get("over_date")
+    over_price = analyst.to_float(item.get("price"))
+    if over_date and over_price and bars:
+        if bars[-1]["d"] < over_date:
+            bars.append({
+                "d": over_date,
+                "o": over_price,
+                "h": over_price,
+                "l": over_price,
+                "c": over_price,
+                "v": int(item.get("volume") or 0),
+            })
+        elif bars[-1]["d"] == over_date:
+            bars[-1]["c"] = over_price
+            bars[-1]["h"] = max(bars[-1]["h"], over_price)
+            bars[-1]["l"] = min(bars[-1]["l"], over_price)
     weekly = get_chart(sess, code, 260, "week")
     monthly = get_chart(sess, code, 240, "month")
     # 네이버가 비우거나 막으면 일봉에서 직접 집계한다
