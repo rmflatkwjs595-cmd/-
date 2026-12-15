@@ -1828,7 +1828,7 @@
     return '<div class="tk-stage">'+cells.map(function(c){
       return '<button class="'+(state.tkStage===c[0]?"on":"")+'" data-tkstage="'+c[0]+'">'+
         '<span class="k">'+c[1]+'</span>'+
-        '<span class="v"><b>'+num(c[2])+'</b><i>'+(isNum(c[3])?num(c[3])+"%":"-")+'</i></span>'+
+        '<span class="v"><b>'+num(c[2])+'건</b><i>'+(isNum(c[3])?"("+num(c[3])+"%)":"")+'</i></span>'+
       '</button>';
     }).join("")+'</div>';
   }
