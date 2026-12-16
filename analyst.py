@@ -1771,13 +1771,17 @@ def make_scenario(close, tech, wave, sup, res, consensus, total):
     ret = (target1 / entry - 1) * 100.0
     rr = ((target1 - entry) / max(1, entry - stop))
     if total >= 75:
-        stance = "적극 분할 매수"
+        stance = "강력 매수"
     elif total >= 66:
-        stance = "분할 매수"
+        stance = "매수"
     elif total >= 55:
-        stance = "눌림 대기"
-    else:
+        stance = "매수 대기"
+    elif total >= 45:
         stance = "관망"
+    elif total >= 35:
+        stance = "매도"
+    else:
+        stance = "강력 매도"
     return {
         "buy_lo": buy_lo, "buy_hi": buy_hi, "entry": entry,
         "target1": target1, "target2": target2, "stop": stop,

@@ -837,9 +837,11 @@ def _simple_card(code, name, market, price, chg, score, lo, hi, target, stop, rr
             "price": price, "chg": chg, "score": score,
             "buy_lo": lo, "buy_hi": hi, "target": target, "exp": exp,
             "stop": stop, "rr": rr,
-            "stance": ("적극 분할 매수" if (score or 0) >= 75 else
-                       "분할 매수" if (score or 0) >= 66 else
-                       "눌림 대기" if (score or 0) >= 55 else "관망"),
+            "stance": ("강력 매수" if (score or 0) >= 75 else
+                       "매수" if (score or 0) >= 66 else
+                       "매수 대기" if (score or 0) >= 55 else
+                       "관망" if (score or 0) >= 45 else
+                       "매도" if (score or 0) >= 35 else "강력 매도"),
             "summary": "",
             "mtf_score": None, "mtf_badge": "", "su": [], "an": None, "mlp_p": None}
 
