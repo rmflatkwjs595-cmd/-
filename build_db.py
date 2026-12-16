@@ -40,6 +40,7 @@ import requests
 
 import analyst
 import ml_model
+import review_learner
 import sectors
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -1023,6 +1024,7 @@ def rebuild(conn):
     except Exception:                                       # noqa: BLE001
         pass
     mlp_model_data = ml_model.load_model(conn)          # 자가학습 신경망 가중치(1회 로드)
+    review_rules = review_learner.load_rules(conn)      # 적중·손절 복기 학습 규칙(1회 로드)
     codes = [r[0] for r in cur.execute("SELECT code FROM stocks").fetchall()]
     n = 0
     for code in codes:
@@ -1077,7 +1079,7 @@ def rebuild(conn):
                                   research, consensus, regime=regime,
                                   weekly=weekly, monthly=monthly, analog=analog,
                                   index_closes=_index_closes(market, item.get("market")),
-                                  mlp=mlp)
+                                  mlp=mlp, review_rules=review_rules)
         if a:
             a["industry"] = sec_nm
             a["industry_no"] = sec_no
@@ -1918,6 +1920,7 @@ def main():
             print("    기존 시뮬 추천 %d건 삭제 → 새 로직으로 재현" % max(0, n or 0))
         seed_simulated_recommendations(conn)
         evaluate_recommendations(conn, online=False)
+        review_learner.analyze_and_learn(conn, log=print)
         build_pattern_pool(conn)
         model = ml_model.train_from_db(conn, log=print)
         if model:
@@ -2027,6 +2030,7 @@ def main():
     evaluate_recommendations(conn, online=False)   # 지난 추천을 실제 일봉으로 먼저 채점
     seed_simulated_recommendations(conn)      # 처음 한 번만 — 과거 일봉 재현 기록
     evaluate_recommendations(conn, online=False)   # 시뮬 기록도 바로 채점
+    review_learner.analyze_and_learn(conn, log=print)
     build_pattern_pool(conn)
     nn = ml_model.train_from_db(conn, log=print)
     if nn:

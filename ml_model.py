@@ -540,13 +540,22 @@ def stage_weight_map(conn):
     base = [REPLAY_WEIGHT] * N_H
     try:
         rows = conn.execute(
-            "SELECT code, rec_date, status, hit_day, hit_swing, hit_long "
+            "SELECT code, rec_date, status, hit_day, hit_swing, hit_long, "
+            "mlp_prob, COALESCE(cause_tags, '') "
             "FROM recommendation_history WHERE status IN ('hit_target','hit_stop') "
             "OR (status='expired' AND source<>'universe')").fetchall()
     except Exception:                                       # noqa: BLE001 (구버전 DB)
-        return {}, {}
-    out, st = {}, {"n": 0, "day": 0, "swing": 0, "long": 0, "stop": 0}
-    for code, rd, status, hd, hs, hl in rows:
+        try:
+            rows = [
+                (*r, None, "") for r in conn.execute(
+                    "SELECT code, rec_date, status, hit_day, hit_swing, hit_long "
+                    "FROM recommendation_history WHERE status IN ('hit_target','hit_stop') "
+                    "OR (status='expired' AND source<>'universe')").fetchall()
+            ]
+        except Exception:                                   # noqa: BLE001
+            return {}, {}
+    out, st = {}, {"n": 0, "day": 0, "swing": 0, "long": 0, "stop": 0, "hard_neg": 0}
+    for code, rd, status, hd, hs, hl, mlp_prob, cause_tags in rows:
         if not code or not rd:
             continue
         hd, hs, hl = int(hd or 0), int(hs or 0), int(hl or 0)
@@ -559,6 +568,14 @@ def stage_weight_map(conn):
             w[2] *= STAGE_BOOST["swing"]
         if hl:
             w[3] *= STAGE_BOOST["long"]
+        if status == "hit_stop":
+            # 고확률 오답(신경망이 55%+ 상승을 봤는데 손절)은 1.6배 집중 재학습
+            if mlp_prob is not None and float(mlp_prob) >= 55.0:
+                w = [x * 1.6 for x in w]
+                st["hard_neg"] += 1
+            # 지수 급락 등 시장 역풍 동반 손절은 개별 종목 패턴 과적합을 막기 위해 0.6배 완화
+            elif cause_tags and "시장 역풍" in cause_tags:
+                w = [x * 0.6 for x in w]
         out[(code, rd)] = w
         st["n"] += 1
         st["day"] += hd

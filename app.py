@@ -620,6 +620,14 @@ def _rec_row(r, brief=True):
         row["mlp"] = r["mlp_prob"]
         row["buy"] = [r["buy_low"], r["buy_high"]]
         row["note"] = r["review_note"] or ""
+    keys = r.keys() if hasattr(r, "keys") else ()
+    if "cause_tags" in keys and r["cause_tags"]:
+        try:
+            row["ct"] = json.loads(r["cause_tags"])
+        except Exception:                                   # noqa: BLE001
+            row["ct"] = []
+    if "cause_summary" in keys and r["cause_summary"]:
+        row["cs"] = r["cause_summary"]
     return row
 
 
@@ -1716,7 +1724,7 @@ def recs():
             "max_ret,min_ret,final_ret,review_note,target_day,target_swing,"
             "target_long,hit_day,hit_swing,hit_long,hit_stage,stop_date,"
             "resolved_day_date,resolved_swing_date,resolved_long_date,"
-            "days_day,days_swing,days_long")
+            "days_day,days_swing,days_long,cause_tags,cause_summary")
     try:
         if src == "universe":
             rows = conn.execute(
@@ -1731,8 +1739,15 @@ def recs():
     except sqlite3.Error:
         conn.close()
         return jsonify(items=[], stats=None, message="추천 이력 테이블이 없습니다.")
+    ri = None
+    try:
+        ri_row = conn.execute("SELECT v FROM meta WHERE k='review_rules'").fetchone()
+        if ri_row and ri_row[0]:
+            ri = json.loads(ri_row[0])
+    except Exception:                                       # noqa: BLE001
+        ri = None
     out = jsonify(items=[_rec_row(r, brief=False) for r in rows],
-                  stats=rec_stats(conn), src=src)
+                  stats=rec_stats(conn), src=src, review_insights=ri)
     conn.close()
     return out
 
