@@ -1287,9 +1287,12 @@
       return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]; }); }
 
   function gradeOf(score){
-    if(score>=70) return {c:"g-a", l:"매수 우위"};
-    if(score>=58) return {c:"g-b", l:"관찰"};
-    return {c:"g-c", l:"중립"};
+    if(score>=75) return {c:"g-a", l:"강력 매수"};
+    if(score>=66) return {c:"g-a", l:"매수"};
+    if(score>=55) return {c:"g-b", l:"매수 대기"};
+    if(score>=45) return {c:"g-c", l:"관망"};
+    if(score>=35) return {c:"g-c", l:"매도"};
+    return {c:"g-c", l:"강력 매도"};
   }
 
   /* ---------------- storage (keep existing key names) ---------------- */
