@@ -2346,13 +2346,12 @@ def analyze_stock(stock, bars, metrics, fundamentals, flows, news, disclosures,
     base_total = (0.20 * tech_score["score"] + 0.14 * wave["score"] + 0.24 * fund +
                   0.14 * flow_score["score"] + 0.12 * news_score["score"] +
                   0.16 * mtf["score"])
-    total = (0.92 * base_total + 0.08 * analog_score
-             if analog_score is not None else base_total)
-    # 자가학습 신경망(MLP) 의견을 종합 점수의 10%로 반영
+    # 다요인 평균으로 50 부근에 몰리는 분산을 복원하고, 유사패턴·신경망은 중심(45/50) 대비 가감으로 반영
+    analog_adj = ((analog_score - 45.0) * 0.18) if analog_score is not None else 0.0
     MLP_WEIGHT = 0.10
     mlp_score = mlp.get("score") if mlp else None
-    if mlp_score is not None:
-        total = (1.0 - MLP_WEIGHT) * total + MLP_WEIGHT * mlp_score
+    mlp_adj = ((mlp_score - 50.0) * 0.30) if mlp_score is not None else 0.0
+    total = 50.0 + (base_total - 50.0) * 1.35 + analog_adj + mlp_adj
 
     # 제리 예상 상승 시점 — D+1·D+3·D+5·D+10 확률·기대수익률에 차트 타점·수급·ATR·재료를 더한다
     rise = rise_forecast({"mlp": mlp or {}, "setups": setups, "signals": ind,
