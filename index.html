@@ -1873,31 +1873,6 @@
       '<div class="tk-bar">'+seg(hit,"hit")+seg(stop,"stop")+seg(exp,"exp")+seg(wait,"wait")+'</div>'+
       stageTiles(p)+
       '<div class="tk-sub">'+sub+'</div>';
-    var ri=state.recs&&state.recs.review_insights;
-    if((full||state.tkOpen)&&ri&&ri.total_resolved){
-      var hc=(ri.hit_causes||[]).slice(0,3).map(function(x){
-        return '<div style="display:flex;justify-content:space-between;font-size:12px;padding:3px 0"><span>'+esc(x.tag)+'</span><b class="up">'+num(x.count)+'건 ('+x.pct+'%)</b></div>';
-      }).join("");
-      var sc=(ri.stop_causes||[]).slice(0,3).map(function(x){
-        return '<div style="display:flex;justify-content:space-between;font-size:12px;padding:3px 0"><span>'+esc(x.tag)+'</span><b class="down">'+num(x.count)+'건 ('+x.pct+'%)</b></div>';
-      }).join("");
-      var rl=(ri.rules||[]).slice(0,4).map(function(r){
-        var pos=r.delta>0;
-        return '<span style="display:inline-flex;align-items:center;gap:4px;font-size:11px;font-weight:700;padding:3px 8px;border-radius:999px;background:var(--bg);border:1px solid var(--line);color:'+(pos?"var(--up)":"var(--down)")+'">'+
-          esc(r.label)+' '+(pos?"+":"")+r.delta+'점 (적중 '+r.win_rate+'%)</span>';
-      }).join("");
-      html+='<div style="margin:12px 16px;padding:12px 14px;border-radius:12px;background:var(--bg2);border:1px solid var(--line)">'+
-        '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">'+
-          '<b style="font-size:13px">🔍 적중·손절 원인 분석 & 자동 학습</b>'+
-          '<span style="font-size:11px;color:var(--ink3)">일봉 대조 '+num(ri.analyzed_n)+'건 (기준 '+ri.base_wr+'%)</span>'+
-        '</div>'+
-        '<div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:8px">'+
-          '<div><div style="font-size:11px;font-weight:700;color:var(--up);margin-bottom:4px">🎯 주요 적중 원인</div>'+(hc||'<div style="font-size:11px;color:var(--ink3)">수집 중</div>')+'</div>'+
-          '<div><div style="font-size:11px;font-weight:700;color:var(--down);margin-bottom:4px">🛑 주요 손절 원인</div>'+(sc||'<div style="font-size:11px;color:var(--ink3)">수집 중</div>')+'</div>'+
-        '</div>'+
-        (rl?'<div style="border-top:1px solid var(--line);padding-top:8px"><div style="font-size:11px;color:var(--ink2);margin-bottom:5px"><b>현재 점수 엔진 자동 보정</b> (복기 데이터 기반)</div><div style="display:flex;flex-wrap:wrap;gap:5px">'+rl+'</div></div>':'')+
-      '</div>';
-    }
     if(!(full||state.tkOpen)) return html;
     html+='<div class="tk-tabs">'+TK_TABS.map(function(t){
       var c=t.k==="all"?total:num(p[t.k]);
