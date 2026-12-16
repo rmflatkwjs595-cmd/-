@@ -1287,12 +1287,13 @@
       return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]; }); }
 
   function gradeOf(score){
-    if(score>=85) return {c:"g-a", l:"강력 매수"};
-    if(score>=66) return {c:"g-a", l:"매수"};
-    if(score>=55) return {c:"g-b", l:"매수 대기"};
-    if(score>=45) return {c:"g-c", l:"관망"};
-    if(score>=35) return {c:"g-c", l:"매도"};
-    return {c:"g-c", l:"강력 매도"};
+    if(score>=90) return {c:"g-a", l:"강력매수", nb:"매수 검토", hd:"보유 유지"};
+    if(score>=80) return {c:"g-a", l:"매수", nb:"분할매수 검토", hd:"보유 유지"};
+    if(score>=70) return {c:"g-b", l:"매수대기", nb:"진입 타점 확인", hd:"추세 관찰"};
+    if(score>=50) return {c:"g-c", l:"중립", nb:"관망", hd:"보유 관찰"};
+    if(score>=40) return {c:"g-c", l:"주의", nb:"진입 보류", hd:"비중 축소 검토"};
+    if(score>=20) return {c:"g-c", l:"매도", nb:"매수 회피", hd:"분할매도 검토"};
+    return {c:"g-c", l:"강력매도", nb:"진입 경고", hd:"매도 우선 검토"};
   }
 
   /* ---------------- storage (keep existing key names) ---------------- */
@@ -2437,7 +2438,7 @@
         '<div class="s">현재가 대비 '+sgn(sc.from_now)+fix(sc.from_now,1)+'%</div></div>'+
       '</div>';
     out+='<div class="vrow"><span class="vb">'+n(a.score)+'점 · '+esc(sc.stance||g.l)+'</span>'+
-      '<span class="vs">'+esc(g.l)+' · 기준 진입 '+won(sc.entry)+' · 리스크 '+fix(sc.risk_pct,1)+'%</span></div>';
+      '<span class="vs">미보유자 '+esc(g.nb)+' · 보유자 '+esc(g.hd)+' · 기준 진입 '+won(sc.entry)+'</span></div>';
     return out;
   }
 

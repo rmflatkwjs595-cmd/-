@@ -1770,18 +1770,20 @@ def make_scenario(close, tech, wave, sup, res, consensus, total):
 
     ret = (target1 / entry - 1) * 100.0
     rr = ((target1 - entry) / max(1, entry - stop))
-    if total >= 85:
-        stance = "강력 매수"
-    elif total >= 66:
+    if total >= 90:
+        stance = "강력매수"
+    elif total >= 80:
         stance = "매수"
-    elif total >= 55:
-        stance = "매수 대기"
-    elif total >= 45:
-        stance = "관망"
-    elif total >= 35:
+    elif total >= 70:
+        stance = "매수대기"
+    elif total >= 50:
+        stance = "중립"
+    elif total >= 40:
+        stance = "주의"
+    elif total >= 20:
         stance = "매도"
     else:
-        stance = "강력 매도"
+        stance = "강력매도"
     return {
         "buy_lo": buy_lo, "buy_hi": buy_hi, "entry": entry,
         "target1": target1, "target2": target2, "stop": stop,
@@ -2378,11 +2380,12 @@ def analyze_stock(stock, bars, metrics, fundamentals, flows, news, disclosures,
         except Exception:                                   # noqa: BLE001
             rev_delta, rev_notes = 0.0, []
     final_score = int(round(clamp(total)))
-    scenario["stance"] = ("강력 매수" if final_score >= 85 else
-                          "매수" if final_score >= 66 else
-                          "매수 대기" if final_score >= 55 else
-                          "관망" if final_score >= 45 else
-                          "매도" if final_score >= 35 else "강력 매도")
+    scenario["stance"] = ("강력매수" if final_score >= 90 else
+                          "매수" if final_score >= 80 else
+                          "매수대기" if final_score >= 70 else
+                          "중립" if final_score >= 50 else
+                          "주의" if final_score >= 40 else
+                          "매도" if final_score >= 20 else "강력매도")
     guide = position_guide(regime, final_score, scenario)
     levels = levels_table(sup, res, close, scenario["stop"], scenario["target1"])
     if not levels:
