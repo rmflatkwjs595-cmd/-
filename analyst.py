@@ -2377,7 +2377,13 @@ def analyze_stock(stock, bars, metrics, fundamentals, flows, news, disclosures,
                 total = clamp(total + rev_delta)
         except Exception:                                   # noqa: BLE001
             rev_delta, rev_notes = 0.0, []
-    guide = position_guide(regime, int(round(clamp(total))), scenario)
+    final_score = int(round(clamp(total)))
+    scenario["stance"] = ("강력 매수" if final_score >= 75 else
+                          "매수" if final_score >= 66 else
+                          "매수 대기" if final_score >= 55 else
+                          "관망" if final_score >= 45 else
+                          "매도" if final_score >= 35 else "강력 매도")
+    guide = position_guide(regime, final_score, scenario)
     levels = levels_table(sup, res, close, scenario["stop"], scenario["target1"])
     if not levels:
         levels = fallback_levels(close, tech, scenario)
