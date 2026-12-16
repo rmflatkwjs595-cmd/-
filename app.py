@@ -837,7 +837,7 @@ def _simple_card(code, name, market, price, chg, score, lo, hi, target, stop, rr
             "price": price, "chg": chg, "score": score,
             "buy_lo": lo, "buy_hi": hi, "target": target, "exp": exp,
             "stop": stop, "rr": rr,
-            "stance": ("강력 매수" if (score or 0) >= 75 else
+            "stance": ("강력 매수" if (score or 0) >= 85 else
                        "매수" if (score or 0) >= 66 else
                        "매수 대기" if (score or 0) >= 55 else
                        "관망" if (score or 0) >= 45 else

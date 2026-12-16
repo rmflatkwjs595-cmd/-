@@ -1770,7 +1770,7 @@ def make_scenario(close, tech, wave, sup, res, consensus, total):
 
     ret = (target1 / entry - 1) * 100.0
     rr = ((target1 - entry) / max(1, entry - stop))
-    if total >= 75:
+    if total >= 85:
         stance = "강력 매수"
     elif total >= 66:
         stance = "매수"
@@ -2378,7 +2378,7 @@ def analyze_stock(stock, bars, metrics, fundamentals, flows, news, disclosures,
         except Exception:                                   # noqa: BLE001
             rev_delta, rev_notes = 0.0, []
     final_score = int(round(clamp(total)))
-    scenario["stance"] = ("강력 매수" if final_score >= 75 else
+    scenario["stance"] = ("강력 매수" if final_score >= 85 else
                           "매수" if final_score >= 66 else
                           "매수 대기" if final_score >= 55 else
                           "관망" if final_score >= 45 else
