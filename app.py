@@ -778,7 +778,7 @@ def status_fields(managed, suspended, row=None):
                 "text": "⚠️ 거래정지 종목 (추천 제외 대상)"}
     elif status:
         warn = {"managed": False, "suspended": False, "status": status,
-                "text": "⚠️ %s 지정 (추천 제외 대상)" % status}
+                "text": "⚠️ %s 지정 (단기 변동성 주의)" % status}
     return {"managed": bool(managed), "suspended": bool(suspended),
             "status": status, "warn": warn}
 

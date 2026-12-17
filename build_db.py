@@ -547,7 +547,7 @@ def collect_all_stocks(sess, managed=None, alerts=None, log=print):
                     kinds.append("관리종목")
             is_managed = 1 if "관리종목" in kinds else 0
             status = "·".join(kinds + (["거래정지"] if halt else []))
-            if kinds or halt:
+            if is_managed or halt:
                 excluded.add(code)
             if not is_common_stock(row, strict_code=False):
                 continue
@@ -556,7 +556,7 @@ def collect_all_stocks(sess, managed=None, alerts=None, log=print):
                 "code": code, "name": name,
                 "market": "코스피" if market == "KOSPI" else "코스닥",
                 "is_managed": is_managed, "is_suspended": 1 if halt else 0,
-                "excluded": 1 if (kinds or halt) else 0,
+                "excluded": 1 if (is_managed or halt) else 0,
                 "status": status, "choseong": choseong(name),
                 "price": int(analyst.to_float(row.get("closePriceRaw")
                                               or row.get("closePrice"), 0) or 0),
@@ -1972,12 +1972,15 @@ def main():
     alerts = collect_alerts(alert_session())
     all_rows, excluded = collect_all_stocks(sess, managed, alerts)
     save_all_stocks(conn, all_rows)
-    excluded |= set(managed) | set(alerts)
+    excluded |= set(managed) | {
+        c for c, v in alerts.items()
+        if v.get("halt") or "관리종목" in (v.get("kinds") or [])
+    }
     purged = purge_excluded(conn, excluded)
     print("    all_stocks %d개 (관리·경보·정지 표시 %d개, 추천 제외 %d개) · 이전 수집분 정리 %d행" % (
-        len(all_rows), sum(1 for r in all_rows if r["excluded"]), len(excluded), purged))
+        len(all_rows), sum(1 for r in all_rows if r["status"]), len(excluded), purged))
 
-    print("[3/6] 스캔 유니버스(관리·거래정지·경보 제외)")
+    print("[3/6] 스캔 유니버스(관리·거래정지 제외, 투자주의·투자경고 포함)")
     universe = collect_universe(sess, skip=excluded)
     if args.codes:
         wanted = set(c.strip() for c in args.codes.split(",") if c.strip())
