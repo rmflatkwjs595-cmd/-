@@ -838,12 +838,7 @@ def _simple_card(code, name, market, price, chg, score, lo, hi, target, stop, rr
             "price": price, "chg": chg, "score": score,
             "buy_lo": lo, "buy_hi": hi, "target": target, "exp": exp,
             "stop": stop, "rr": rr,
-            "stance": ("강력매수" if (score or 0) >= 90 else
-                       "매수" if (score or 0) >= 80 else
-                       "매수대기" if (score or 0) >= 70 else
-                       "중립" if (score or 0) >= 50 else
-                       "주의" if (score or 0) >= 40 else
-                       "매도" if (score or 0) >= 20 else "강력매도"),
+            "stance": analyst.grade_of(score),
             "summary": "",
             "mtf_score": None, "mtf_badge": "", "su": [], "an": None, "mlp_p": None}
 
@@ -1670,6 +1665,10 @@ def load():
             d["rank"] = rank
             lists["day_trade"].append(d)
 
+        # 등급 배지는 항상 점수 기준 7단계 표와 일치시킨다
+        for _card in list(cards.values()) + list(buy_cards.values()):
+            _card["stance"] = analyst.grade_of(_card.get("score"))
+
         # sector_map은 cards에 포함된 종목만 유지해 초기 페이로드를 64KB 미만으로 유지
         sector_map = {k: [c for c in v if c in cards] for k, v in sector_map.items()}
         sector_map = {k: v for k, v in sector_map.items() if v}
@@ -2121,6 +2120,7 @@ def stock(code):
                 _fbars = [{"d": x[0], "o": x[1], "h": x[2], "l": x[3], "c": x[4], "v": x[5]}
                           for x in day] if day else None
                 a = _keep_jerry_note(a, analyst.compute_targets_and_note(a, bars=_fbars))
+                analyst.sync_stance(a)          # 점수와 7단계 등급을 항상 맞춘다
                 return jsonify(report=a, bars=candles["day"], ma=mas["day"],
                                candles_day=candles["day"], candles_week=candles["week"],
                                candles_month=candles["month"], candles_year=candles["year"],
@@ -2137,6 +2137,7 @@ def stock(code):
     _lbars = [{"d": x[0], "o": x[1], "h": x[2], "l": x[3], "c": x[4], "v": x[5]}
               for x in candles["day"]] if candles.get("day") else None
     a.update(analyst.compute_targets_and_note(a, bars=_lbars))   # 라이브 분석도 같은 규칙의 목표가·노트
+    analyst.sync_stance(a)          # 점수와 7단계 등급을 항상 맞춘다
     return jsonify(report=a, bars=candles["day"], ma=mas["day"],
                    candles_day=candles["day"], candles_week=candles["week"],
                    candles_month=candles["month"], candles_year=candles["year"],

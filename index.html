@@ -17,6 +17,14 @@
     --flat:#8b95a1;
     --gold:#3182f6; --gold-bg:#e8f3ff; --gold-line:#d3e5ff;
     --buy:#8b95a1;
+    /* 7단계 점수 등급 배지 색 (라이트) */
+    --g-s-bg:#c92a2a; --g-s-fg:#ffffff;
+    --g-a-bg:#e1efff; --g-a-fg:#1254b8;
+    --g-b-bg:#d9f4ee; --g-b-fg:#096b5e;
+    --g-c-bg:#f2f4f6; --g-c-fg:#4e5968;
+    --g-d-bg:#fff0d2; --g-d-fg:#965000;
+    --g-e-bg:#eee5ff; --g-e-fg:#5c34c2;
+    --g-f-bg:#4c1d27; --g-f-fg:#ffffff;
     --note-bg:#f4f6f9; --note-line:#e7ecf2;
     --ok:#0b9e6d; --ok-bg:#e6f7ef;
     --shadow:0 2px 10px rgba(15,23,42,.04);
@@ -37,6 +45,14 @@
     --flat:#6f7783;
     --gold:#4b93fb; --gold-bg:#16273f; --gold-line:#27405f;
     --buy:#6f7783;
+    /* 7단계 점수 등급 배지 색 (다크) */
+    --g-s-bg:#d13438; --g-s-fg:#ffffff;
+    --g-a-bg:#16273f; --g-a-fg:#7cb8ff;
+    --g-b-bg:#0f2e28; --g-b-fg:#55dcc0;
+    --g-c-bg:#23262c; --g-c-fg:#b0b8c4;
+    --g-d-bg:#3b2a0c; --g-d-fg:#ffc56b;
+    --g-e-bg:#2b2147; --g-e-fg:#c5a9ff;
+    --g-f-bg:#5a1f2b; --g-f-fg:#ffe0e5;
     --note-bg:rgba(255,255,255,.045); --note-line:rgba(255,255,255,.055);
     --ok:#2ad39a; --ok-bg:#10281f;
     --shadow:0 2px 10px rgba(0,0,0,.35);
@@ -206,27 +222,43 @@
         background:var(--card); box-shadow:var(--shadow); margin:0 0 12px; overflow:hidden}
   .card .rail{display:none}
   .card .tap{display:block; width:100%; text-align:left; padding:16px 16px 14px}
-  .c-top{display:flex; align-items:flex-start; gap:10px; padding-left:28px}
+  .c-top{display:flex; align-items:center; gap:10px; padding-left:28px}
   .c-nm{min-width:0; flex:1 1 auto}
-  .c-nm .n{font-size:18px; font-weight:800; letter-spacing:-.035em; line-height:1.25;
-           overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
-  .c-tag{display:flex; align-items:center; gap:6px; margin-top:5px; min-width:0}
-  .c-tag .ind{font-size:11.5px; color:var(--muted); background:var(--sunk);
-              border-radius:6px; padding:2px 6px; max-width:112px;
-              overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
-  .c-tag .mk{font-size:11px; color:var(--dim); white-space:nowrap;
-             overflow:hidden; text-overflow:ellipsis; font-variant-numeric:tabular-nums}
+  .c-nm .n{display:flex; align-items:center; gap:6px; min-width:0;
+           font-size:18px; font-weight:800; letter-spacing:-.035em; line-height:1.25}
+  .c-nm .n .nm{min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+  .c-nm .n .ind{flex:0 0 auto; font-size:11.5px; color:var(--muted); background:var(--sunk);
+                border-radius:6px; padding:2px 6px; max-width:112px;
+                overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+  .c-nm .n .br-rk{flex:0 0 auto; margin-right:0}
+  @media (max-width:359px){
+    .c-top{gap:8px; padding-left:24px}
+    .c-nm .n{font-size:16px; gap:5px}
+    .c-nm .n .ind{max-width:66px; font-size:10px; padding:1px 5px}
+    .c-score{min-width:54px; padding:5px 6px 6px}
+    .c-score b{font-size:17px}
+    .c-score i{font-size:9.5px}
+    .br-rk{min-width:22px; padding:0 5px; font-size:10.5px}
+  }
   .c-score{flex:0 0 auto; display:flex; flex-direction:column; align-items:center;
            justify-content:center; gap:1px; min-width:62px; padding:6px 9px 7px;
            border-radius:12px; background:var(--accent-bg); color:var(--accent)}
   .c-score b{font-size:19px; font-weight:800; line-height:1; letter-spacing:-.045em;
              font-variant-numeric:tabular-nums}
   .c-score b small{font-size:11px; font-weight:700; margin-left:1px; letter-spacing:0}
-  .c-score i{font-style:normal; font-size:10px; font-weight:700; opacity:.9;
+  .c-score i{font-style:normal; font-size:10px; font-weight:700;
              white-space:nowrap; line-height:1.3; max-width:74px; overflow:hidden;
              text-overflow:ellipsis}
-  .card.g-b .c-score{background:var(--sunk); color:var(--ink2)}
-  .card.g-c .c-score{background:var(--sunk); color:var(--muted)}
+  /* 7단계 점수 등급별 배지 색 — 90↑ 강력매수(레드) / 80↑ 매수(블루) /
+     70↑ 매수대기(틸) / 50↑ 중립(그레이) / 40↑ 주의(앰버) / 20↑ 매도(퍼플) /
+     19↓ 강력매도(다크 버건디) */
+  .card.g-s .c-score{background:var(--g-s-bg); color:var(--g-s-fg)}
+  .card.g-a .c-score{background:var(--g-a-bg); color:var(--g-a-fg)}
+  .card.g-b .c-score{background:var(--g-b-bg); color:var(--g-b-fg)}
+  .card.g-c .c-score{background:var(--g-c-bg); color:var(--g-c-fg)}
+  .card.g-d .c-score{background:var(--g-d-bg); color:var(--g-d-fg)}
+  .card.g-e .c-score{background:var(--g-e-bg); color:var(--g-e-fg)}
+  .card.g-f .c-score{background:var(--g-f-bg); color:var(--g-f-fg)}
 
   .c-hero{display:flex; align-items:flex-end; gap:12px; margin-top:14px}
   .c-hero .hcol{min-width:0; display:flex; flex-direction:column; gap:2px}
@@ -581,6 +613,13 @@
   .vrow{display:flex; align-items:center; gap:8px; padding:0 2px 12px; min-width:0}
   .vb{flex:0 0 auto; font-size:11.5px; font-weight:800; color:var(--accent);
       background:var(--accent-bg); border-radius:20px; padding:4px 10px}
+  .vb.g-s{background:var(--g-s-bg); color:var(--g-s-fg)}
+  .vb.g-a{background:var(--g-a-bg); color:var(--g-a-fg)}
+  .vb.g-b{background:var(--g-b-bg); color:var(--g-b-fg)}
+  .vb.g-c{background:var(--g-c-bg); color:var(--g-c-fg)}
+  .vb.g-d{background:var(--g-d-bg); color:var(--g-d-fg)}
+  .vb.g-e{background:var(--g-e-bg); color:var(--g-e-fg)}
+  .vb.g-f{background:var(--g-f-bg); color:var(--g-f-fg)}
   .vs{font-size:11px; color:var(--muted); min-width:0; overflow:hidden;
       text-overflow:ellipsis; white-space:nowrap}
 
@@ -1337,13 +1376,13 @@
       return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]; }); }
 
   function gradeOf(score){
-    if(score>=90) return {c:"g-a", l:"강력매수", nb:"매수 검토", hd:"보유 유지"};
+    if(score>=90) return {c:"g-s", l:"강력매수", nb:"매수 검토", hd:"보유 유지"};
     if(score>=80) return {c:"g-a", l:"매수", nb:"분할매수 검토", hd:"보유 유지"};
     if(score>=70) return {c:"g-b", l:"매수대기", nb:"진입 타점 확인", hd:"추세 관찰"};
     if(score>=50) return {c:"g-c", l:"중립", nb:"관망", hd:"보유 관찰"};
-    if(score>=40) return {c:"g-c", l:"주의", nb:"진입 보류", hd:"비중 축소 검토"};
-    if(score>=20) return {c:"g-c", l:"매도", nb:"매수 회피", hd:"분할매도 검토"};
-    return {c:"g-c", l:"강력매도", nb:"진입 경고", hd:"매도 우선 검토"};
+    if(score>=40) return {c:"g-d", l:"주의", nb:"진입 보류", hd:"비중 축소 검토"};
+    if(score>=20) return {c:"g-e", l:"매도", nb:"매수 회피", hd:"분할매도 검토"};
+    return {c:"g-f", l:"강력매도", nb:"진입 경고", hd:"매도 우선 검토"};
   }
 
   /* ---------------- storage (keep existing key names) ---------------- */
@@ -1544,11 +1583,11 @@
     return '<article class="card '+g.c+'" data-code="'+esc(c.code)+'">'+
       '<div class="tap" data-open="'+esc(c.code)+'" role="button" tabindex="0">'+
         '<div class="c-top">'+
-          '<div class="c-nm"><div class="n">'+esc(c.name)+'</div>'+
-            '<div class="c-tag">'+(c.ind?'<span class="ind">'+esc(c.ind)+'</span>':'')+
-              '<span class="mk">'+esc(c.market||"")+' '+esc(c.code||"")+'</span></div></div>'+
+          '<div class="c-nm"><div class="n">'+
+            (c.ind?'<span class="ind">'+esc(c.ind)+'</span>':'')+
+            '<span class="nm">'+esc(c.name)+'</span></div></div>'+
           '<span class="c-score"><b>'+n(c.score)+'<small>점</small></b>'+
-            '<i>'+esc(c.stance||g.l)+'</i></span>'+
+            '<i>'+esc(g.l)+'</i></span>'+
         '</div>'+
         '<div class="c-hero">'+
           '<div class="hcol"><span class="lb">현재가</span>'+
@@ -2032,11 +2071,11 @@
     return '<article class="card br'+(rank===1?" top1":"")+' '+g.c+'" data-code="'+esc(c.code)+'">'+
       '<div class="tap" data-open="'+esc(c.code)+'" role="button" tabindex="0">'+
         '<div class="c-top">'+
-          '<div class="c-nm"><div class="n"><span class="br-rk">#'+rank+'</span>'+esc(c.name)+'</div>'+
-            '<div class="c-tag">'+(c.ind?'<span class="ind">'+esc(c.ind)+'</span>':'')+
-              '<span class="mk">'+esc(c.market||"")+' '+esc(c.code||"")+'</span></div></div>'+
+          '<div class="c-nm"><div class="n"><span class="br-rk">#'+rank+'</span>'+
+            (c.ind?'<span class="ind">'+esc(c.ind)+'</span>':'')+
+            '<span class="nm">'+esc(c.name)+'</span></div></div>'+
           '<span class="c-score"><b>'+n(c.score)+'<small>점</small></b>'+
-            '<i>'+esc(c.stance||g.l)+'</i></span>'+
+            '<i>'+esc(g.l)+'</i></span>'+
         '</div>'+
         '<div class="br-badge '+(inz?"in":"near")+'">'+
           '<span class="t">'+esc(it.label||"")+'</span>'+
@@ -2084,11 +2123,11 @@
     return '<article class="card dt'+(rank===1?" top1":"")+' '+g.c+'" data-code="'+esc(c.code)+'">'+
       '<div class="tap" data-open="'+esc(c.code)+'" role="button" tabindex="0">'+
         '<div class="c-top">'+
-          '<div class="c-nm"><div class="n"><span class="br-rk">#'+rank+'</span>'+esc(c.name)+'</div>'+
-            '<div class="c-tag">'+(c.ind?'<span class="ind">'+esc(c.ind)+'</span>':'')+
-              '<span class="mk">'+esc(c.market||"")+' '+esc(c.code||"")+'</span></div></div>'+
+          '<div class="c-nm"><div class="n"><span class="br-rk">#'+rank+'</span>'+
+            (c.ind?'<span class="ind">'+esc(c.ind)+'</span>':'')+
+            '<span class="nm">'+esc(c.name)+'</span></div></div>'+
           '<span class="c-score"><b>'+n(c.score)+'<small>점</small></b>'+
-            '<i>'+esc(c.stance||g.l)+'</i></span>'+
+            '<i>'+esc(g.l)+'</i></span>'+
         '</div>'+
         '<div class="br-badge in"><span class="t">⚡ '+esc(it.dt_tag||"당일 단타")+'</span>'+
           '<span class="d">손익비 '+fix(it.dt_rr,2)+'</span></div>'+
@@ -2600,7 +2639,7 @@
       '<div class="cell"><div class="k">손익비</div><div class="v">'+fix(sc.rr,2)+'</div>'+
         '<div class="s">현재가 대비 '+sgn(sc.from_now)+fix(sc.from_now,1)+'%</div></div>'+
       '</div>';
-    out+='<div class="vrow"><span class="vb">'+n(a.score)+'점 · '+esc(sc.stance||g.l)+'</span>'+
+    out+='<div class="vrow"><span class="vb '+g.c+'">'+n(a.score)+'점 · '+esc(g.l)+'</span>'+
       '<span class="vs">미보유자 '+esc(g.nb)+' · 보유자 '+esc(g.hd)+' · 기준 진입 '+won(sc.entry)+'</span></div>';
     return out;
   }

@@ -21,6 +21,33 @@ from datetime import date as _date
 
 MA_WINDOWS = (5, 20, 60, 112, 224)
 
+# 7단계 투자의견 표 (90~100 강력매수 / 80~89 매수 / 70~79 매수대기 /
+# 50~69 중립 / 40~49 주의 / 20~39 매도 / 1~19 강력매도)
+GRADE_TABLE = ((90, "강력매수"), (80, "매수"), (70, "매수대기"),
+               (50, "중립"), (40, "주의"), (20, "매도"))
+
+
+def grade_of(score):
+    """점수를 7단계 투자의견 문구로 바꾼다 — 모든 화면·저장에 같은 표를 쓴다."""
+    try:
+        s = float(score)
+    except (TypeError, ValueError):
+        return "강력매도"
+    for cut, label in GRADE_TABLE:
+        if s >= cut:
+            return label
+    return "강력매도"
+
+
+def sync_stance(a):
+    """report의 score와 scenario['stance']가 어긋나지 않게 7단계 표로 맞춘다."""
+    if not isinstance(a, dict):
+        return a
+    sc = a.get("scenario")
+    if isinstance(sc, dict):
+        sc["stance"] = grade_of(a.get("score"))
+    return a
+
 _BAR_RE = re.compile(
     r'data="(\d{8})\|([^|"]+)\|([^|"]+)\|([^|"]+)\|([^|"]+)\|([^|"]+)"'
 )
@@ -1770,20 +1797,7 @@ def make_scenario(close, tech, wave, sup, res, consensus, total):
 
     ret = (target1 / entry - 1) * 100.0
     rr = ((target1 - entry) / max(1, entry - stop))
-    if total >= 90:
-        stance = "강력매수"
-    elif total >= 80:
-        stance = "매수"
-    elif total >= 70:
-        stance = "매수대기"
-    elif total >= 50:
-        stance = "중립"
-    elif total >= 40:
-        stance = "주의"
-    elif total >= 20:
-        stance = "매도"
-    else:
-        stance = "강력매도"
+    stance = grade_of(total)
     return {
         "buy_lo": buy_lo, "buy_hi": buy_hi, "entry": entry,
         "target1": target1, "target2": target2, "stop": stop,
@@ -2384,12 +2398,7 @@ def analyze_stock(stock, bars, metrics, fundamentals, flows, news, disclosures,
         except Exception:                                   # noqa: BLE001
             rev_delta, rev_notes = 0.0, []
     final_score = int(round(clamp(total)))
-    scenario["stance"] = ("강력매수" if final_score >= 90 else
-                          "매수" if final_score >= 80 else
-                          "매수대기" if final_score >= 70 else
-                          "중립" if final_score >= 50 else
-                          "주의" if final_score >= 40 else
-                          "매도" if final_score >= 20 else "강력매도")
+    scenario["stance"] = grade_of(final_score)
     guide = position_guide(regime, final_score, scenario)
     levels = levels_table(sup, res, close, scenario["stop"], scenario["target1"])
     if not levels:
@@ -3723,7 +3732,7 @@ def pick_fields(a):
         "score": a["score"],
         "buy_lo": sc["buy_lo"], "buy_hi": sc["buy_hi"], "target": sc["target1"],
         "exp": sc["expected_return"], "stop": sc["stop"], "rr": sc["rr"],
-        "stance": sc["stance"],
+        "stance": grade_of(a.get("score")),
         # 카드 요약은 2개 태그만 — /api/load 64KB 유지(전체 태그·해설은 상세 리포트에)
         "summary": " · ".join((a.get("tags") or [])[:2]) or a["summary"],
         "mtf_score": mtf.get("score"), "mtf_badge": mtf.get("badge") or "",

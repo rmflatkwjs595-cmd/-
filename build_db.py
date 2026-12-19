@@ -1094,6 +1094,7 @@ def carry_jerry(old, a, check_date=True):
         a["score"] = old["score"]
         if isinstance(a.get("scores"), dict):
             a["scores"]["total"] = old["score"]
+    analyst.sync_stance(a)          # 점수가 바뀌면 7단계 등급도 같이 맞춘다
     return a
 
 
@@ -1974,6 +1975,7 @@ def restore_jerry(conn, snap, trade_date, log=print):
             d["score"] = keep["score"]
             if isinstance(d.get("scores"), dict):
                 d["scores"]["total"] = keep["score"]
+        analyst.sync_stance(d)      # 점수가 바뀌면 7단계 등급도 같이 맞춘다
         cur.execute("UPDATE analysis SET score=?, json=? WHERE code=?",
                     (d.get("score"), json.dumps(d, ensure_ascii=False), code))
         n += 1
