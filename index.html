@@ -2124,7 +2124,7 @@
 
   /* ---------------- 1개월 예상가 ---------------- */
   var FC_SORTS=[{k:"ret_desc",x:"상승률순"},{k:"ret_asc",x:"하락률순"},{k:"score_desc",x:"점수순"},{k:"price_desc",x:"가격순"},{k:"prob_desc",x:"상승확률순"}];
-  var FC_NOTICE="과거 차트·수급 패턴 기반 통계적 기대가(참고용)";
+  var FC_NOTICE="20거래일 기준 예상가 (참고용)";
   function fcState(){
     if(!state.fc) state.fc={q:"",sort:"ret_desc",page:0,items:[],total:0,more:true,loading:false,loaded:false,error:"",req:0,notice:FC_NOTICE};
     return state.fc;
@@ -2196,7 +2196,6 @@
     el.innerHTML='<div class="fc-top"><div class="fc-box"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.6-3.6"/></svg>'+
         '<input id="fc-q" type="search" inputmode="search" autocomplete="off" placeholder="종목명·코드·초성 검색 (전 종목)" value="'+esc(f.q)+'"></div></div>'+
       '<div class="fc-sorts">'+sorts+'</div>'+
-      '<div class="fc-note">'+esc(f.notice||FC_NOTICE)+' · 한 달 = 20거래일 · 예상 범위는 20일 변동성(√20) 기준</div>'+
       '<div id="fc-body">'+fcBodyHTML()+'</div>';
     var inp=$("fc-q");
     if(inp){
@@ -2215,14 +2214,13 @@
     if(f.price==null && a.pred_20d_price==null) return "";
     if(f.price==null){ f={price:a.pred_20d_price,ret:a.pred_20d_ret,low:a.pred_20d_low,high:a.pred_20d_high,prob:a.prob_d20,band_pct:null,base_price:a.price,notice:FC_NOTICE}; }
     var ret=isNum(f.ret)?Number(f.ret):null;
-    return '<div class="panel"><div class="p-hd"><span class="l">1M</span><h3>📅 한 달 뒤 예상가 <small>20거래일</small></h3>'+
+    return '<div class="panel"><div class="p-hd"><span class="l">1M</span><h3>📅 한 달 뒤 예상가 <small>20거래일 · 참고용</small></h3>'+
       '<span class="r">'+(f.prob!=null?"상승확률 "+n(f.prob)+"%":"참고용")+'</span></div>'+
       '<div class="f20g">'+
         '<div class="f20c"><div class="k">예상가</div><div class="v '+cls(ret)+'">'+fcMoney(f.price)+'</div><div class="s '+cls(ret)+'">'+(ret==null?"-":sgn(ret)+fix(ret,2)+"%")+'</div></div>'+
         '<div class="f20c"><div class="k">예상 범위</div><div class="v sm">'+(f.low==null?"-":fcMoney(f.low)+" ~ "+fcMoney(f.high))+'</div><div class="s">'+(f.band_pct!=null?"±"+fix(f.band_pct,1)+"% 변동성":"20일 변동성")+'</div></div>'+
-        '<div class="f20c"><div class="k">현재가</div><div class="v">'+fcMoney(f.base_price!=null?f.base_price:a.price)+'</div><div class="s">20거래일 뒤 기준</div></div>'+
-      '</div>'+
-      '<div class="f20n">'+esc(f.notice||FC_NOTICE)+' — 신경망 D+20 기대수익률과 최근 20일 변동성으로 계산합니다.</div></div>';
+        '<div class="f20c"><div class="k">현재가</div><div class="v">'+fcMoney(f.base_price!=null?f.base_price:a.price)+'</div></div>'+
+      '</div></div>';
   }
 
   function renderList(){
