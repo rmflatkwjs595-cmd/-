@@ -2367,6 +2367,10 @@ def analyze_stock(stock, bars, metrics, fundamentals, flows, news, disclosures,
         mlp_out = dict(mlp, weight=MLP_WEIGHT)
         mlp_out.update({k: rise[k] for k in ("rise_window", "rise_days_est", "rise_reason")
                         if rise.get(k)})
+    # 한 달(20거래일) 뒤 예상 주가 — 신경망 D+20 기대수익률 + 20일 변동성 범위
+    f20 = forecast_20d(close, mlp, bars=bars,
+                       atr_pct=((ind.get("atr") or {}).get("pct")),
+                       us=is_us_market(stock.get("market")))
 
     scenario = make_scenario(close, tech, wave, sup, res, consensus, total)
     rev_delta, rev_notes = 0.0, []
@@ -2470,6 +2474,8 @@ def analyze_stock(stock, bars, metrics, fundamentals, flows, news, disclosures,
         "analog": analog,
         "rise": (rise or None),
         "mlp": mlp_out,
+        "forecast_20d": f20,
+        **forecast_flat(f20),
         "review_adj": ({"delta": rev_delta, "notes": rev_notes} if rev_notes else None),
         "risk": {"guide": guide, "levels": levels},
         "quant": quant,
@@ -2539,6 +2545,104 @@ def _target_money(v, us):
     if us:
         return ("$" + format(f, ",.2f")) if abs(f) >= 1 else ("$" + format(f, ",.4f"))
     return format(int(round(f)), ",") + "원"
+
+
+# ----------------------------------------- 한 달(20거래일) 뒤 예상 주가
+FORECAST_HORIZON = "20거래일(약 1개월)"
+FORECAST_NOTICE = "과거 차트·수급 패턴 기반 통계적 기대가(참고용)"
+
+
+def _forecast_band_pct(bars=None, atr_pct=None):
+    """20거래일 예상 범위의 한쪽 폭(%) — 최근 20일 일간수익률 표준편차(또는 ATR) 기준.
+
+    σ20 = 일간 변동성 × √20. 일봉이 있으면 종가 일간수익률 표준편차를 쓰고, 없으면
+    ATR%를 일간 변동성 대용으로 쓴다. 너무 좁거나 넓지 않게 3~40%로 자른다.
+    """
+    daily = None
+    if bars and len(bars) >= 6:
+        cs = [float(b.get("c") or 0) for b in bars[-21:]]
+        rs = [(cs[i] / cs[i - 1] - 1.0) for i in range(1, len(cs)) if cs[i - 1] > 0]
+        if len(rs) >= 5:
+            m = sum(rs) / len(rs)
+            v = sum((x - m) ** 2 for x in rs) / (len(rs) - 1)
+            daily = v ** 0.5
+    try:
+        ap = float(atr_pct) / 100.0 if atr_pct is not None else None
+    except (TypeError, ValueError):
+        ap = None
+    if ap and ap > 0:
+        daily = max(daily or 0.0, ap * 0.7)
+    if not daily or daily <= 0:
+        return 8.0
+    band = daily * (20.0 ** 0.5) * 100.0
+    return max(3.0, min(40.0, band))
+
+
+def forecast_20d(price, mlp, bars=None, atr_pct=None, us=None):
+    """한 달(20거래일) 뒤 예상 주가 — 신경망 D+20 기대수익률·상승확률 + 변동성 범위.
+
+    반환: {"horizon","price","ret","low","high","band_pct","prob","base_price",
+           "basis","notice"} / 예측 불가면 None.
+      · price = 현재가 × (1 + ret_d20/100) — 한국 정수 원 · 미국 소수 2자리 달러
+      · low/high = 현재가 × (1 + (ret_d20 ∓ band_pct)/100) — 20일 변동성(√20) 범위
+      · prob = prob_d20 (%)
+    """
+    try:
+        px = float(price or 0)
+    except (TypeError, ValueError):
+        px = 0.0
+    if px <= 0 or not mlp:
+        return None
+    try:
+        ret = float(mlp.get("ret_d20"))
+    except (TypeError, ValueError):
+        return None
+    if ret != ret:                       # NaN
+        return None
+    ret = max(-40.0, min(40.0, ret))
+    try:
+        prob = (int(round(float(mlp.get("prob_d20"))))
+                if mlp.get("prob_d20") is not None else None)
+    except (TypeError, ValueError):
+        prob = None
+    band = _forecast_band_pct(bars, atr_pct)
+    if us is None:
+        us = False
+    if us:
+        def rf(x):
+            return round(float(x), 2)
+        floor = 0.01
+    else:
+        def rf(x):
+            return int(tick_round(float(x)))
+        floor = 1
+    pred = px * (1.0 + ret / 100.0)
+    low = px * (1.0 + (ret - band) / 100.0)
+    high = px * (1.0 + (ret + band) / 100.0)
+    return {
+        "horizon": FORECAST_HORIZON,
+        "base_price": (round(px, 2) if us else int(round(px))),
+        "price": rf(max(pred, floor)),
+        "ret": round(ret, 2),
+        "low": rf(max(low, floor)),
+        "high": rf(max(high, floor)),
+        "band_pct": round(band, 1),
+        "prob": prob,
+        "basis": "신경망 D+20 기대수익률·20일 변동성(√20)",
+        "notice": FORECAST_NOTICE,
+    }
+
+
+def forecast_flat(f20):
+    """리포트 최상위에 펼쳐 넣는 한 달 뒤 예상가 필드 5개."""
+    f = f20 or {}
+    return {
+        "pred_20d_price": f.get("price"),
+        "pred_20d_ret": f.get("ret"),
+        "pred_20d_low": f.get("low"),
+        "pred_20d_high": f.get("high"),
+        "prob_d20": f.get("prob"),
+    }
 
 
 def compute_day_target(a):
@@ -3217,7 +3321,7 @@ def analyst_note_paras(c):
     return [p1, p2, p3]
 
 
-def compute_targets_and_note(a):
+def compute_targets_and_note(a, bars=None):
     """차트·수급·대가기법·뉴스·과거 유사패턴을 종합해 단기·중장기 목표가와 ANALYST NOTE를 만든다.
 
     저장된 리포트(dict a)만으로 계산하므로, DB에 있는 기존 종목과 라이브 분석(신규상장주·
@@ -3272,6 +3376,10 @@ def compute_targets_and_note(a):
         mlp_rise = dict(a.get("mlp") or {})
         mlp_rise.update({k: rise[k] for k in ("rise_window", "rise_days_est", "rise_reason")
                          if rise.get(k)})
+    # 한 달(20거래일) 뒤 예상가 — 저장된 신경망 D+20 값과 ATR로 즉시 재계산
+    f20 = forecast_20d(close, a.get("mlp"), bars=bars,
+                       atr_pct=((a.get("signals") or {}).get("atr") or {}).get("pct"),
+                       us=us)
 
     entry = numv(sc.get("entry"), close)
     stop = numv(sc.get("stop")) or None
@@ -3551,6 +3659,8 @@ def compute_targets_and_note(a):
         "day_target": day,
         "rise": (rise or None),
         "mlp": mlp_rise,
+        "forecast_20d": f20,
+        **forecast_flat(f20),
     }
 
 
@@ -3601,6 +3711,11 @@ def pick_fields(a):
     """/api/load 카드용 요약 필드(64KB 제한을 위해 꼭 필요한 값만)."""
     sc = a["scenario"]
     mtf = a.get("mtf") or {}
+    _pf = a.get("forecast_20d")
+    if not _pf:
+        _pf = forecast_20d(a.get("price"), a.get("mlp"),
+                           atr_pct=((a.get("signals") or {}).get("atr") or {}).get("pct"),
+                           us=is_us_market(a.get("market")))
     return {
         "code": a["code"], "name": a["name"], "market": a["market"],
         "ind": a.get("industry") or "",
@@ -3617,6 +3732,12 @@ def pick_fields(a):
         "an": ((a.get("analog") or {}).get("win") or {}).get("d5"),
         # 자가학습 신경망(MLP) D+5 상승확률(%) — 카드 배지용
         "mlp_p": (a.get("mlp") or {}).get("prob_up5"),
+        # 한 달(20거래일) 뒤 예상가 요약 — 카드 배지용
+        "pred20": _pf.get("price") if _pf else None,
+        "ret20": _pf.get("ret") if _pf else None,
+        "lo20": _pf.get("low") if _pf else None,
+        "hi20": _pf.get("high") if _pf else None,
+        "prob20": _pf.get("prob") if _pf else None,
     }
 
 

@@ -17,6 +17,7 @@ Top Pick 15개만이 아니라 관리·경보·거래정지를 뺀 전 종목(�
   python3 record_all_recs.py --no-prune         # 오래된 universe 행 정리 생략
 """
 import argparse
+import json
 import os
 import sqlite3
 import sys
@@ -29,9 +30,10 @@ sys.path.insert(0, HERE)
 
 import analyst                                    # noqa: E402
 import build_db                                  # noqa: E402
+import ml_model                                  # noqa: E402
 
 STATS = {"fetch_ok": 0, "fetch_fail": 0, "no_bars": 0, "stale": 0, "analyzed": 0,
-         "scored": 0, "inserted": 0, "skipped_live": 0, "errors": []}
+         "scored": 0, "inserted": 0, "skipped_live": 0, "forecast": 0, "errors": []}
 LOCK = threading.Lock()
 _TLS = threading.local()
 
@@ -56,8 +58,11 @@ def to_dicts(rows):
             for r in rows]
 
 
-def work(item, rec_date, count, eval_cache, cache_bars, log_every=None):
-    """한 종목: 일봉 수집 → 경량 분석 → 기록할 행(dict) 반환."""
+def work(item, rec_date, count, eval_cache, cache_bars, log_every=None, model=None):
+    """한 종목: 일봉 수집 → 경량 분석 → 기록할 행(dict) 반환.
+
+    model(신경망)이 있으면 D+20 예상가(forecast_20d)도 함께 계산해 돌려준다.
+    """
     code, name, market = item
     try:
         rows = fetch_day(code, count)
@@ -84,9 +89,16 @@ def work(item, rec_date, count, eval_cache, cache_bars, log_every=None):
         eval_cache[code] = rows[-cache_bars:]
     bars = to_dicts(rows[-count:])
     price = int(rows[-1][4])
+    # 한 달(20거래일) 뒤 예상가용 신경망 추론 — 227봉 이상 있어야 피처가 완성된다
+    mlp = None
+    if model is not None and len(bars) >= 230:
+        try:
+            mlp = ml_model.predict_for_bars(bars, model)
+        except Exception:                                   # noqa: BLE001
+            mlp = None
     try:
         a = analyst.analyze_stock({"code": code, "name": name, "market": market},
-                                  bars, {}, {}, [], [], [], [], {}, regime=None)
+                                  bars, {}, {}, [], [], [], [], {}, regime=None, mlp=mlp)
     except Exception as exc:                                # noqa: BLE001
         with LOCK:
             STATS["errors"].append((code, "analyze: %s" % exc))
@@ -95,20 +107,75 @@ def work(item, rec_date, count, eval_cache, cache_bars, log_every=None):
         STATS["analyzed"] += 1
     if not a:
         return None
+    f20 = a.get("forecast_20d")
+    fdata = None
+    if f20 and f20.get("price") is not None:
+        fdata = {"name": name, "market": market, "price": price,
+                 "chg": a.get("change_pct"), "score": int(a.get("score") or 0),
+                 "forecast": f20}
+        with LOCK:
+            STATS["forecast"] += 1
     sc = a.get("scenario") or {}
     if not sc.get("target1") or not sc.get("stop") or price <= 0:
-        return None
+        return ({"_forecast_only": True, **fdata} if fdata else None)
     st = analyst.stage_targets(a)                 # 1차 단타 · 2차 스윙 · 3차 중장기
     if not st:
-        return None
+        return ({"_forecast_only": True, **fdata} if fdata else None)
     with LOCK:
         STATS["scored"] += 1
-    return {"code": code, "name": name, "rec_date": rec_date, "price": price,
-            "buy_lo": int(sc.get("buy_lo") or 0), "buy_hi": int(sc.get("buy_hi") or 0),
-            "target": st["target_swing"], "stop": int(sc["stop"]),
-            "target_day": st["target_day"], "target_swing": st["target_swing"],
-            "target_long": st["target_long"],
-            "score": int(a.get("score") or 0), "trade_date": a.get("trade_date")}
+    out = {"code": code, "name": name, "rec_date": rec_date, "price": price,
+           "buy_lo": int(sc.get("buy_lo") or 0), "buy_hi": int(sc.get("buy_hi") or 0),
+           "target": st["target_swing"], "stop": int(sc["stop"]),
+           "target_day": st["target_day"], "target_swing": st["target_swing"],
+           "target_long": st["target_long"],
+           "score": int(a.get("score") or 0), "trade_date": a.get("trade_date")}
+    if fdata:
+        out.update(fdata)
+    return out
+
+
+def save_forecasts(conn, results, rec_date, log=print, dry=False):
+    """결과 전체로 forecast_20d(한 달 뒤 예상가 경량 테이블)를 통째로 갱신한다.
+
+    뉴스·수급·재무까지 반영해 analysis에 저장된 종목(스캔 171종목)은 그 리포트의
+    forecast_20d·score를 그대로 쓴다 — 상세 화면·카드와 같은 값으로 맞춘다.
+    """
+    full = {}
+    try:
+        for code, raw in conn.execute("SELECT code, json FROM analysis").fetchall():
+            try:
+                full[code] = json.loads(raw)
+            except (TypeError, ValueError):
+                pass
+    except sqlite3.Error:
+        full = {}
+    rows = []
+    for r in results or []:
+        code = r.get("code")
+        if not code:
+            continue
+        fa = full.get(code) or {}
+        f = fa.get("forecast_20d") or r.get("forecast")
+        if not f or f.get("price") is None:
+            continue
+        rows.append((code, fa.get("name") or r.get("name"), fa.get("market") or r.get("market"),
+                     fa.get("price") if fa.get("price") is not None else r["price"],
+                     fa.get("change_pct") if fa.get("change_pct") is not None else r.get("chg"),
+                     fa.get("score") if fa.get("score") is not None else r.get("score"),
+                     f.get("prob"), f.get("ret"),
+                     f.get("price"), f.get("ret"), f.get("low"), f.get("high"),
+                     f.get("band_pct"), rec_date, build_db._now()))
+    if dry:
+        log("    (dry-run: forecast_20d %d종목 계산됨)" % len(rows))
+        return len(rows)
+    build_db.ensure_forecast_table(conn)
+    conn.execute("DELETE FROM forecast_20d")
+    conn.executemany(
+        "INSERT OR REPLACE INTO forecast_20d(" + ",".join(build_db.FORECAST_COLS) + ") "
+        "VALUES(" + ",".join("?" * len(build_db.FORECAST_COLS)) + ")", rows)
+    conn.commit()
+    log("    한 달 뒤 예상가 forecast_20d: %d종목 저장" % len(rows))
+    return len(rows)
 
 
 def insert_rows(conn, rows, dry=False, log=print):
@@ -208,7 +275,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--limit", type=int, default=0, help="앞 N종목만(시험용)")
     ap.add_argument("--workers", type=int, default=10)
-    ap.add_argument("--bars", type=int, default=200, help="받을 일봉 수(180~200)")
+    ap.add_argument("--bars", type=int, default=300,
+                    help="받을 일봉 수(300 — 신경망 224일선 피처·D+20 예상가에 230봉 필요)")
     ap.add_argument("--missing-max", type=int, default=300,
                     help="대상 목록 밖 pending 종목을 따로 조회할 최대 수")
     ap.add_argument("--cache-bars", type=int, default=90, help="채점용으로 남길 봉 수")
@@ -223,6 +291,16 @@ def main():
     t0 = time.time()
     conn = build_db.db()
     log = print
+    model = None
+    try:
+        model = ml_model.load_model(conn)
+    except Exception:                                       # noqa: BLE001
+        model = None
+    if model:
+        log("[모델] 한 달 뒤 예상가 신경망: v%s · 구간 %s" % (
+            model.get("v"), model.get("hours")))
+    else:
+        log("[모델] 저장된 신경망이 없어 한 달 뒤 예상가는 건너뜁니다")
 
     # 1) 대상 종목 — 관리·경보·거래정지 제외 일반 상장종목
     rows = conn.execute("SELECT code,name,market FROM all_stocks "
@@ -251,7 +329,7 @@ def main():
     done = [0]
 
     def task(item):
-        r = work(item, rec_date, args.bars, eval_cache, args.cache_bars)
+        r = work(item, rec_date, args.bars, eval_cache, args.cache_bars, model=model)
         with LOCK:
             done[0] += 1
             if done[0] % 200 == 0:
@@ -265,13 +343,18 @@ def main():
         for r in ex.map(task, items):
             if r:
                 results.append(r)
-    log("    수집 완료: 성공 %d · 응답없음 %d · 봉부족 %d · 오늘 미거래 %d · 분석 %d · 채점가능 %d (%.0fs)" % (
+    log("    수집 완료: 성공 %d · 응답없음 %d · 봉부족 %d · 오늘 미거래 %d · 분석 %d · 채점가능 %d · 예상가 %d (%.0fs)" % (
         STATS["fetch_ok"], STATS["fetch_fail"], STATS["no_bars"], STATS["stale"],
-        STATS["analyzed"], STATS["scored"], time.time() - t0))
+        STATS["analyzed"], STATS["scored"], STATS["forecast"], time.time() - t0))
+
+    # 3.5) 한 달 뒤 예상가 경량 테이블 갱신(전 종목)
+    if model is not None:
+        save_forecasts(conn, results, rec_date, log=log, dry=args.dry_run)
 
     # 4) universe로 기록
-    if results:
-        insert_rows(conn, results, dry=args.dry_run, log=log)
+    rec_rows = [r for r in results if not r.get("_forecast_only")]
+    if rec_rows:
+        insert_rows(conn, rec_rows, dry=args.dry_run, log=log)
     else:
         log("    기록할 종목이 없습니다")
 

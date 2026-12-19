@@ -129,6 +129,13 @@ CREATE TABLE IF NOT EXISTS research (
 CREATE TABLE IF NOT EXISTS analysis (
     code TEXT PRIMARY KEY, trade_date TEXT, score INTEGER, json TEXT
 );
+CREATE TABLE IF NOT EXISTS forecast_20d (
+    code TEXT PRIMARY KEY, name TEXT, market TEXT,
+    price REAL, change_pct REAL, score INTEGER,
+    prob_d20 INTEGER, ret_d20 REAL,
+    pred_20d_price REAL, pred_20d_ret REAL, pred_20d_low REAL, pred_20d_high REAL,
+    band_pct REAL, trade_date TEXT, updated_at TEXT
+);
 CREATE TABLE IF NOT EXISTS index_bars (
     code TEXT NOT NULL, date TEXT NOT NULL,
     open REAL, high REAL, low REAL, close REAL, volume INTEGER,
@@ -974,12 +981,12 @@ def _tf_bars(cur, code, tf):
 
 
 def log_mlp_horizons(model):
-    """4구간(D+1·D+3·D+5·D+10) 학습 결과를 한 줄씩 남긴다."""
+    """5구간(D+1·D+3·D+5·D+10·D+20) 학습 결과를 한 줄씩 남긴다."""
     if not model:
         return
     vh = model.get("val_h") or {}
     bits = []
-    for k in ("d1", "d3", "d5", "d10"):
+    for k in ("d1", "d3", "d5", "d10", "d20"):
         m = vh.get(k) or {}
         bits.append("D+%s AUC %s·적중 %s%%(평균 %s%%)" % (
             k[1:], m.get("auc"), m.get("acc"), m.get("base")))
@@ -990,8 +997,8 @@ def log_mlp_horizons(model):
         ch = c.get("val_h") or {}
         print("    1D CNN 구간별 검증: " + " · ".join(
             "D+%s AUC %s" % (k[1:], (ch.get(k) or {}).get("auc"))
-            for k in ("d1", "d3", "d5", "d10")))
-        print("    1D CNN 안전장치: 비중 %s%% (%s) · 앙상블 D+5 AUC %s > MLP %s" % (
+            for k in ("d1", "d3", "d5", "d10", "d20")))
+        print("    1D CNN 안전장치: 비중 %s%% (%s) · 앙상블 D+5 AUC %s vs MLP %s" % (
             int(round(float(c.get("weight") or 0) * 100)),
             "활성" if c.get("active") else "대기(MLP 100%)",
             ((c.get("auc_ens") or {}).get("d5") or {}).get(str(c.get("weight"))),
@@ -1013,6 +1020,83 @@ def log_rise_mix(conn):
             "%s %d" % (k, v) for k, v in cnt.most_common()))
 
 
+
+# ---------------------------------------------------- 한 달 뒤 예상가 경량 테이블
+FORECAST_TABLE_SQL = """CREATE TABLE IF NOT EXISTS forecast_20d (
+    code TEXT PRIMARY KEY, name TEXT, market TEXT,
+    price REAL, change_pct REAL, score INTEGER,
+    prob_d20 INTEGER, ret_d20 REAL,
+    pred_20d_price REAL, pred_20d_ret REAL, pred_20d_low REAL, pred_20d_high REAL,
+    band_pct REAL, trade_date TEXT, updated_at TEXT
+);"""
+FORECAST_COLS = ("code", "name", "market", "price", "change_pct", "score", "prob_d20",
+                 "ret_d20", "pred_20d_price", "pred_20d_ret", "pred_20d_low",
+                 "pred_20d_high", "band_pct", "trade_date", "updated_at")
+JERRY_KEEP_KEYS = ("jerry_signal", "jerry_updated", "note_paras", "comment", "summary")
+
+
+def ensure_forecast_table(conn):
+    conn.execute(FORECAST_TABLE_SQL)
+    return conn
+
+
+def forecast_row_from_a(a):
+    """분석 결과(dict a)의 forecast_20d → forecast_20d 테이블 행(dict)."""
+    if not a:
+        return None
+    f = a.get("forecast_20d")
+    if not f or f.get("price") is None:
+        return None
+    return {
+        "code": a.get("code"), "name": a.get("name"), "market": a.get("market"),
+        "price": a.get("price"), "change_pct": a.get("change_pct"),
+        "score": a.get("score"), "prob_d20": f.get("prob"),
+        "ret_d20": f.get("ret"), "pred_20d_price": f.get("price"),
+        "pred_20d_ret": f.get("ret"), "pred_20d_low": f.get("low"),
+        "pred_20d_high": f.get("high"), "band_pct": f.get("band_pct"),
+        "trade_date": a.get("trade_date"), "updated_at": _now(),
+    }
+
+
+def save_forecast_row(cur, a):
+    """analyst 결과 1건을 forecast_20d 테이블에 저장(있으면 교체)."""
+    r = forecast_row_from_a(a)
+    if not r:
+        return None
+    cur.execute(
+        "INSERT OR REPLACE INTO forecast_20d(" + ",".join(FORECAST_COLS) + ") "
+        "VALUES(" + ",".join("?" * len(FORECAST_COLS)) + ")",
+        tuple(r[c] for c in FORECAST_COLS))
+    return r
+
+
+def carry_jerry(old, a, check_date=True):
+    """재분석 결과 a를 쓰기 직전, 기존 행에 있던 제리 최종 판단을 그대로 얹는다.
+
+    기준일이 같은 날의 판단만 유지한다(check_date=False면 날짜와 무관하게 유지 — 미국판은
+    apply_jerry가 jerry_updated를 비워 둔 행이 있다). 저장된 note_paras·comment·score를
+    엔진 재계산 결과로 덮어쓰지 않게 한다.
+    """
+    if not isinstance(old, dict) or not isinstance(a, dict):
+        return a
+    if not old.get("jerry_updated") and not old.get("jerry_signal"):
+        return a
+    if check_date:
+        ju = str(old.get("jerry_updated") or "")[:10]
+        td = str(a.get("trade_date") or "")[:10]
+        if not ju or ju != td:
+            return a
+    for k in JERRY_KEEP_KEYS:
+        if k in old:
+            a[k] = old[k]
+    if old.get("score") is not None:
+        a["engine_score"] = old.get("engine_score", a.get("score"))
+        a["score"] = old["score"]
+        if isinstance(a.get("scores"), dict):
+            a["scores"]["total"] = old["score"]
+    return a
+
+
 def rebuild(conn):
     """DB의 원자료만으로 분석을 다시 계산한다."""
     cur = conn.cursor()
@@ -1023,6 +1107,7 @@ def rebuild(conn):
         regime = market.get("regime") or "혼조"
     except Exception:                                       # noqa: BLE001
         pass
+    ensure_forecast_table(conn)                         # 한 달 뒤 예상가 경량 테이블
     mlp_model_data = ml_model.load_model(conn)          # 자가학습 신경망 가중치(1회 로드)
     review_rules = review_learner.load_rules(conn)      # 적중·손절 복기 학습 규칙(1회 로드)
     codes = [r[0] for r in cur.execute("SELECT code FROM stocks").fetchall()]
@@ -1083,10 +1168,22 @@ def rebuild(conn):
         if a:
             a["industry"] = sec_nm
             a["industry_no"] = sec_no
+            # 재분석으로 덮기 전에 같은 기준일의 제리 최종 판단을 유지한다
+            try:
+                orow = cur.execute("SELECT json FROM analysis WHERE code=?",
+                                   (code,)).fetchone()
+                if orow and orow[0]:
+                    a = carry_jerry(json.loads(orow[0]), a, check_date=True)
+            except (TypeError, ValueError):
+                pass
             cur.execute("INSERT OR REPLACE INTO analysis(code,trade_date,score,json) "
                         "VALUES(?,?,?,?)",
                         (code, a["trade_date"], a["score"],
                          json.dumps(a, ensure_ascii=False)))
+            try:
+                save_forecast_row(cur, a)
+            except sqlite3.Error:
+                pass
             n += 1
     conn.commit()
     return n

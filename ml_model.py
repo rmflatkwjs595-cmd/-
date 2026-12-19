@@ -13,16 +13,16 @@
 구조
 ----
   (1) MLP — 오늘 기준 요약 지표 18개
-    Input(18) -> Dense(32, ReLU) -> Dense(16, ReLU) -> Output(8)
-    출력 1~4: D+1 · D+3 · D+5 · D+10 상승 확률(Sigmoid)
-    출력 5~8: D+1 · D+3 · D+5 · D+10 기대수익률 %(Linear, 학습 시 1/10로 스케일)
-    손실 = 4구간 (BCE + 0.5*MSE) 평균 + L2 weight decay,  optimizer = Adam
+    Input(18) -> Dense(32, ReLU) -> Dense(16, ReLU) -> Output(10)
+    출력 1~5: D+1 · D+3 · D+5 · D+10 · D+20 상승 확률(Sigmoid)
+    출력 6~10: D+1 · D+3 · D+5 · D+10 · D+20 기대수익률 %(Linear, 학습 시 1/10로 스케일)
+    손실 = 5구간 (BCE + 0.5*MSE) 평균 + L2 weight decay,  optimizer = Adam
     마지막에 검증 구간 로짓으로 구간별 Platt 보정(sigmoid(a·z+b))을 맞춰
     확률을 실제 상승 빈도에 가깝게 조정
   (2) 1D CNN — 최근 20거래일 봉의 '모양'(수익률·고저폭·몸통비율·거래량비·
       5일선 이격·20일 위치 6채널)을 통째로 보는 가벼운 합성곱망
     Input(20 x 6) -> Conv1D(k=3, 10ch) -> ReLU -> GlobalAvg+MaxPool -> Dense(16)
-    -> Output(8, MLP와 같은 4확률 + 4기대수익률). 순수 NumPy(im2col) 구현이라
+    -> Output(10, MLP와 같은 5확률 + 5기대수익률). 순수 NumPy(im2col) 구현이라
     512MB 서버에서도 학습 10~25초·추론 수 ms로 끝난다.
   (3) 앙상블 — 검증셋에서 CNN 단독 D+5 AUC가 안전선(0.515)을 넘고 앙상블 AUC가
       MLP 단독보다 실제로 좋을 때만 CNN 비중(0.20~0.35)을 싣는다. 기준 미달이면
@@ -46,7 +46,7 @@ import json
 import time
 
 META_KEY = "mlp_model"
-VERSION = 5
+VERSION = 6
 REPLAY_WEIGHT = 3.0     # 채점이 끝난 실전 추천(목표 달성·손절 이탈) 표본의 학습 가중치
 # 3단계 목표(1차 단타 D+1 · 2차 스윙 D+5 · 3차 중장기 D+10) 달성 표본은 그 구간을 더 무겁게
 # 학습한다 — 신경망이 실제로 맞힌 단계의 확률을 키우고, 못 닿은 단계는 실패 사례로 남긴다.
@@ -80,12 +80,12 @@ N_IN = len(FEATURE_KEYS)
 # 이미 -1~+1로 정규화된 제리 신호는 경험적 표준편차 대신 고정 스케일을 쓴다(0 근처에 몰려도 안전)
 FIXED_SCALE = {"news_sig": 1.0, "jerry_sig": 1.0}
 
-# 예측 구간(거래일). API·화면의 prob_d1/prob_d3/prob_d5/prob_d10, ret_d1~ret_d10 순서와 같다.
-HORIZONS = (1, 3, 5, 10)
+# 예측 구간(거래일). API·화면의 prob_d1/prob_d3/prob_d5/prob_d10/prob_d20, ret_d1~ret_d20 순서와 같다.
+HORIZONS = (1, 3, 5, 10, 20)
 N_H = len(HORIZONS)
-ARCH = (N_IN, 32, 16, 2 * N_H)    # 상승 로짓 4개 + 기대수익률 4개
+ARCH = (N_IN, 32, 16, 2 * N_H)    # 상승 로짓 5개 + 기대수익률 5개(D+1·D+3·D+5·D+10·D+20)
 WARMUP = 224          # 224일선까지 필요 → 224번째 봉부터 피처가 완성된다
-LABEL_MAX = HORIZONS[-1]   # 가장 긴 라벨(D+10)이 있는 구간만 학습 표본으로 쓴다
+LABEL_MAX = HORIZONS[-1]   # 가장 긴 라벨(D+20)이 있는 구간만 학습 표본으로 쓴다
 RET_SCALE = 10.0      # 기대수익률 %를 1/10로 스케일해 회귀 안정화
 VAL_RATIO = 0.2       # 시계열 기준 최근 20%를 검증셋으로
 EPOCHS = 60
@@ -474,7 +474,7 @@ def _jerry_val(score):
 def build_dataset(conn, log=None):
     """analyst.db 일봉 → (X, 상승 라벨 (n,4), 수익률 (n,4), 날짜, 종목코드, 종목 수, 시퀀스).
 
-    라벨 열 순서는 HORIZONS(D+1·D+3·D+5·D+10)와 같다. D+10 라벨이 있는 구간만 쓴다.
+    라벨 열 순서는 HORIZONS(D+1·D+3·D+5·D+10·D+20)와 같다. D+20 라벨이 있는 구간만 쓴다.
     시퀀스(마지막)는 1D CNN 입력 — X와 같은 행 순서·같은 표본이라 두 모델을 같은
     훈련/검증 분할로 비교할 수 있다.
     """
@@ -503,7 +503,7 @@ def build_dataset(conn, log=None):
         if X is None or not len(idx):
             continue
         c = np.array([float(b["c"]) for b in bars], dtype=float)
-        keep = idx <= len(bars) - 1 - LABEL_MAX            # 가장 긴 라벨(D+10)이 있는 구간만
+        keep = idx <= len(bars) - 1 - LABEL_MAX            # 가장 긴 라벨(D+20)이 있는 구간만
         idx, X = idx[keep], X[keep]
         if not len(idx):
             continue
@@ -1018,6 +1018,7 @@ def _train_cnn_block(np, Str, ytr, rtr, wtr, Sv, yv, rv, p_mlp_val=None,
     base_d5 = ((base_h or {}).get("d5") or {}).get("base")
     return {
         "v": 1,
+        "hours": list(HORIZONS),
         "win": WIN, "ch": SEQ_CH, "names": list(SEQ_NAMES),
         "labels": {k: SEQ_LABELS[k] for k in SEQ_NAMES},
         "filters": CNN_F, "kernel": CNN_K, "dense": CNN_D,
@@ -1123,10 +1124,11 @@ def train_from_db(conn, epochs=EPOCHS, log=None):
         if ep % 10 == 0 or ep == epochs:
             vm = _metrics(P, Xv, yv, rv)
             hh = vm.get("h") or {}
-            say("    MLP epoch %02d/%d  train %.4f  val %.4f  AUC D+1 %s · D+3 %s · D+5 %s · D+10 %s" % (
+            say("    MLP epoch %02d/%d  train %.4f  val %.4f  AUC D+1 %s · D+3 %s · D+5 %s · D+10 %s · D+20 %s" % (
                 ep, epochs, tr_loss, va_loss,
                 hh.get("d1", {}).get("auc"), hh.get("d3", {}).get("auc"),
-                hh.get("d5", {}).get("auc"), hh.get("d10", {}).get("auc")))
+                hh.get("d5", {}).get("auc"), hh.get("d10", {}).get("auc"),
+                hh.get("d20", {}).get("auc")))
         if patience >= 10:
             say("    MLP 조기 종료 (epoch %d, val 손실 개선 정체)" % ep)
             break
@@ -1231,12 +1233,18 @@ def load_model(conn):
             f = int(c.get("filters") or CNN_F)
             d = int(c.get("dense") or CNN_D)
             kc = int(c.get("kernel") or CNN_K) * int(c.get("ch") or SEQ_CH)
+            # 출력 폭은 저장된 가중치에서 직접 읽는다 — 구모델(4구간=8출력)도 안전하게 로드
+            raw_o = base64.b64decode(c["w"]["O"].encode("ascii"))
+            n_o = (len(raw_o) // 4 // d) if d else 2 * N_H
+            if n_o < 2 or n_o % 2 != 0:
+                n_o = 2 * N_H
             c["_P"] = {
                 "K": _decode(c["w"]["K"], (kc, f)), "kb": _decode(c["w"]["kb"], (f,)),
                 "D": _decode(c["w"]["D"], (2 * f, d)), "db": _decode(c["w"]["db"], (d,)),
-                "O": _decode(c["w"]["O"], (d, 2 * N_H)),
-                "ob": _decode(c["w"]["ob"], (2 * N_H,)),
+                "O": _decode(c["w"]["O"], (d, n_o)),
+                "ob": _decode(c["w"]["ob"], (n_o,)),
             }
+            c["_n_out"] = n_o
             c["_mu"] = np.array(c["mu"], dtype=float)
             c["_sd"] = np.array(c["sd"], dtype=float)
             m["cnn"] = c
@@ -1270,8 +1278,9 @@ def signal_text(prob_pct):
 def predict(model, feats):
     """표준화 → 순전파 → 구간별 확률·기대수익률.
 
-    반환: prob_d1/prob_d3/prob_d5/prob_d10(%), ret_d1~ret_d10(%),
+    반환: prob_d1/prob_d3/prob_d5/prob_d10/prob_d20(%), ret_d1~ret_d20(%),
           prob_up5·exp_ret10(기존 호환 = D+5·D+10), signal, score, base.
+    저장된 모델의 hours/arch를 기준으로 계산하므로 구모델(D+1~D+10 4구간)도 그대로 추론한다.
     score는 D+5 확률을 검증 구간 상승 빈도 기준으로 50 중심에 옮긴 0~100 의견 점수다.
     """
     np = _np()
@@ -1291,38 +1300,44 @@ def predict(model, feats):
     base = float(model.get("base_rate") or 50.0)
     ca = model.get("calib") or []
     out = {"base": round(base, 1)}
-    hours = list(model.get("hours") or [])
-    if hours == list(HORIZONS) and z3.shape[1] >= 2 * N_H:
-        for k, h in enumerate(HORIZONS):
+    try:
+        hours = [int(h) for h in (model.get("hours") or [])]
+    except (TypeError, ValueError):
+        hours = []
+    n_out = int(z3.shape[1])
+    if hours and len(hours) * 2 == n_out:
+        n_h = n_out // 2
+        for k, h in enumerate(hours):
             pair = ca[k] if (isinstance(ca, list) and len(ca) > k
                              and isinstance(ca[k], (list, tuple))) else (1.0, 0.0)
             p = float(_sigmoid(float(pair[0]) * z3[0, k] + float(pair[1])))
             out["prob_d%d" % h] = int(round(p * 100.0))
-            out["ret_d%d" % h] = round(float(z3[0, N_H + k]) * rs, 2)
-        p5 = out["prob_d5"] / 100.0
+            out["ret_d%d" % h] = round(float(z3[0, n_h + k]) * rs, 2)
+        p5 = float(out.get("prob_d5", 50)) / 100.0
     else:
-        # 4구간 이전(2출력) 모델 호환 — D+5 확률·D+10 기대수익률만 제공
+        # 구버전(2출력) 모델 호환 — D+5 확률·D+10 기대수익률만 제공
         pair = ca if (isinstance(ca, (list, tuple)) and len(ca) == 2
                       and not isinstance(ca[0], (list, tuple))) else (1.0, 0.0)
         p = float(_sigmoid(float(pair[0]) * z3[0, 0] + float(pair[1])))
         out["prob_d5"] = int(round(p * 100.0))
         out["ret_d10"] = round(float(z3[0, 1]) * rs, 2)
         p5 = p
-    out["prob_up5"] = out["prob_d5"]
-    out["exp_ret10"] = out["ret_d10"]
+        hours = [5, 10]
+    out["prob_up5"] = out.get("prob_d5")
+    out["exp_ret10"] = out.get("ret_d10")
     score = int(round(max(0.0, min(100.0, 50.0 + (p5 * 100.0 - base)))))
     out["score"] = score
     out["signal"] = "신경망 " + signal_text(score)
     # 구간별 0~100 점수 — 그 구간 검증 상승 빈도를 50으로 둔 상대값(평균 종목 = 50)
     vh = model.get("val_h") or {}
     hb = {}
-    for h in HORIZONS:
+    for h in hours:
         b = (vh.get("d%d" % h) or {}).get("base")
         if b is not None:
             hb["d%d" % h] = round(float(b), 1)
     if hb:
         out["hb"] = hb
-    for h in HORIZONS:
+    for h in hours:
         pv = out.get("prob_d%d" % h)
         if pv is None:
             continue
@@ -1336,7 +1351,8 @@ def cnn_predict(model, bars, base=None):
     """마지막 봉 기준 1D CNN 단독 추론 — 20일 차트 모양만 보고 낸 확률·기대수익률.
 
     봉이 WIN개 미만이거나(신규상장주 등) 저장된 CNN 가중치가 없으면 None.
-    반환: prob_d1/d3/d5/d10(%), ret_d1~d10(%), score(MLP와 같은 0~100 기준).
+    반환: prob_d1/d3/d5/d10/d20(%), ret_d1~d20(%), score(MLP와 같은 0~100 기준).
+    저장된 CNN의 출력 폭(구모델 8출력 포함)을 읽어 구간을 맞춘다.
     """
     np = _np()
     c = (model or {}).get("cnn") or {}
@@ -1359,19 +1375,27 @@ def cnn_predict(model, bars, base=None):
     zo = _cnn_logits(P, x)[0]
     rs = float(model.get("ret_scale") or RET_SCALE)
     ca = c.get("calib") or []
+    n_out = int(len(zo))
+    n_h = n_out // 2
+    try:
+        hours = [int(h) for h in (c.get("hours") or model.get("hours") or [])]
+    except (TypeError, ValueError):
+        hours = []
+    if len(hours) * 2 != n_out:
+        hours = list(HORIZONS[:n_h])
     out = {}
-    for k, h in enumerate(HORIZONS):
+    for k, h in enumerate(hours):
         pair = ca[k] if (len(ca) > k and isinstance(ca[k], (list, tuple))) else (1.0, 0.0)
         p = float(_sigmoid(float(pair[0]) * zo[k] + float(pair[1])))
         out["prob_d%d" % h] = int(round(p * 100.0))
-        out["ret_d%d" % h] = round(float(zo[N_H + k]) * rs, 2)
+        out["ret_d%d" % h] = round(float(zo[n_h + k]) * rs, 2)
     b0 = base if base is not None else c.get("base")
     try:
         b0 = float(b0)
     except (TypeError, ValueError):
         b0 = 50.0
     out["base"] = round(b0, 1)
-    out["score"] = int(round(max(0.0, min(100.0, 50.0 + (out["prob_d5"] - b0)))))
+    out["score"] = int(round(max(0.0, min(100.0, 50.0 + (out.get("prob_d5", 50.0) - b0)))))
     return out
 
 
@@ -1401,18 +1425,20 @@ def predict_for_bars(bars, model, jerry_signal=None, news=None, disclosures=None
                 bars, news, disclosures, research)[-1]), 2)
         except Exception:                                   # noqa: BLE001
             pass
+    try:
+        hours = [int(h) for h in (model.get("hours") or HORIZONS)]
+    except (TypeError, ValueError):
+        hours = list(HORIZONS)
     # MLP 단독 값은 화면의 '두 모델 판단 비교' 칸에 그대로 남긴다(앙상블 전 원본)
-    out["mlp_only"] = {
-        "score": out.get("score"), "signal": out.get("signal"),
-        "prob_d1": out.get("prob_d1"), "prob_d3": out.get("prob_d3"),
-        "prob_d5": out.get("prob_d5"), "prob_d10": out.get("prob_d10"),
-        "auc": (model.get("val") or {}).get("auc"),
-    }
+    out["mlp_only"] = {"score": out.get("score"), "signal": out.get("signal"),
+                       "auc": (model.get("val") or {}).get("auc")}
+    for h in hours:
+        out["mlp_only"]["prob_d%d" % h] = out.get("prob_d%d" % h)
     # ------------------------------------------- 1D CNN(20일 차트 모양) + 안전장치
     c = model.get("cnn") or {}
-    meta = {"active": False, "weight": 0.0, "auc": None, "score": None,
-            "prob_d1": None, "prob_d3": None, "prob_d5": None, "prob_d10": None,
-            "hint": ""}
+    meta = {"active": False, "weight": 0.0, "auc": None, "score": None, "hint": ""}
+    for h in hours:
+        meta["prob_d%d" % h] = None
     if c:
         base5 = (out.get("hb") or {}).get("d5")
         cn = cnn_predict(model, bars, base=base5)
@@ -1420,32 +1446,32 @@ def predict_for_bars(bars, model, jerry_signal=None, news=None, disclosures=None
         if cn is None:
             meta["hint"] = "봉 %d개 미만 — CNN은 건너뜁니다" % int(c.get("win") or WIN)
         else:
-            for k in ("prob_d1", "prob_d3", "prob_d5", "prob_d10"):
-                meta[k] = cn.get(k)
+            for h in hours:
+                meta["prob_d%d" % h] = cn.get("prob_d%d" % h)
             meta["score"] = cn.get("score")
             w = float(c.get("weight") or 0.0) if c.get("active") else 0.0
             if w > 0:
                 meta["active"] = True
                 meta["weight"] = round(w, 2)
                 meta["hint"] = "20일 차트 모양 반영 · 비중 %d%%" % int(round(w * 100.0))
-                for h in HORIZONS:
+                for h in hours:
                     pm = out.get("prob_d%d" % h)
                     pc = cn.get("prob_d%d" % h)
                     if pm is None or pc is None:
                         continue
-                    out["prob_d%d" % h] = int(round(
-                        _blend_probs(float(pm) / 100.0, float(pc) / 100.0, w) * 100.0))
                     rm = out.get("ret_d%d" % h)
                     rc = cn.get("ret_d%d" % h)
                     if rm is not None and rc is not None:
                         out["ret_d%d" % h] = round((1.0 - w) * float(rm) + w * float(rc), 2)
+                    out["prob_d%d" % h] = int(round(
+                        _blend_probs(float(pm) / 100.0, float(pc) / 100.0, w) * 100.0))
                 hb = out.get("hb") or {}
                 base5f = float(hb.get("d5") if hb.get("d5") is not None
                                else (out.get("base") or 50.0))
                 p5 = float(out.get("prob_d5") or 0.0) / 100.0
                 out["score"] = int(round(max(0.0, min(100.0, 50.0 + (p5 * 100.0 - base5f)))))
                 out["signal"] = "신경망 " + signal_text(out["score"])
-                for h in HORIZONS:
+                for h in hours:
                     pv = out.get("prob_d%d" % h)
                     if pv is None:
                         continue

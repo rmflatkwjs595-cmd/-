@@ -2,6 +2,7 @@
 """AI 주식 애널리스트 - Flask 백엔드.
 
 GET /api/load            시장 브리핑 + Top Pick 카드 목록(64KB 미만) + 4대 타점별 추천 + rec_stats 요약
+GET /api/forecast_20d   한 달(20거래일) 뒤 예상가 전 종목 목록(검색·정렬·페이지)
 GET /api/recs            추천 이력 전체(목표가·손절가 도달 채점·복기 코멘트) — 트래커 필터/전체 보기용
 GET /api/stock/<code>    종목 상세 리포트(DB) · 없으면 네이버 라이브 분석(신규상장주는 일봉 5개부터)
                          — 관리·거래정지·경보 종목은 분석은 그대로 보여 주고 경고 배지(warn)를 함께 준다
@@ -560,7 +561,7 @@ def mlp_summary(conn):
     info = {"n": m.get("n"), "acc": val.get("acc"), "auc": val.get("auc"),
             "top": [x.get("label") for x in (m.get("importance") or [])[:4]],
             "rec": {"n": rec.get("cases"), "w": rec.get("w")} if rec.get("cases") else None,
-            "at": m.get("trained_at"), "v": m.get("v")}
+            "at": m.get("trained_at"), "v": m.get("v"), "hours": m.get("hours")}
     if c:
         info["cnn"] = {"active": bool(c.get("active")),
                       "w": c.get("weight"),
@@ -1695,6 +1696,7 @@ def load():
             buy_cards=buy_cards,
             stocks=cards,
             mlp_info=mlp_summary(conn),
+            forecast=_forecast_meta(conn),
             rec_stats=rec_stats(conn),
             count=len(items),
             built_at=meta(conn, "built_at", ""),
@@ -1702,6 +1704,117 @@ def load():
     finally:
         conn.close()
 
+
+
+# ------------------------------------------------- 한 달 뒤 예상가 API
+def _forecast_model_info(conn):
+    """ forecast_20d 화면용 신경망 요약(D+20 포함). """
+    try:
+        raw = ml_model.model_json(conn)
+        if not raw:
+            return None
+        m = json.loads(raw)
+    except Exception:                                       # noqa: BLE001
+        return None
+    vh = (m.get("val_h") or {}).get("d20") or {}
+    c = m.get("cnn") or {}
+    cvh = (c.get("val_h") or {}).get("d20") or {}
+    return {
+        "v": m.get("v"), "hours": m.get("hours"),
+        "trained_at": m.get("trained_at"),
+        "d20": {"auc": vh.get("auc"), "acc": vh.get("acc"),
+                "rmse": vh.get("rmse"), "base": vh.get("base")},
+        "cnn_active": bool(c.get("active")), "cnn_weight": c.get("weight"),
+        "cnn_d20": {"auc": cvh.get("auc"), "acc": cvh.get("acc")},
+    }
+
+
+def _forecast_meta(conn):
+    try:
+        row = conn.execute(
+            "SELECT COUNT(*), MAX(updated_at), MAX(trade_date) FROM forecast_20d"
+        ).fetchone()
+        n, upd, td = int(row[0] or 0), row[1], row[2]
+    except sqlite3.Error:
+        try:
+            build_db.ensure_forecast_table(conn)
+            conn.commit()
+        except Exception:                                   # noqa: BLE001
+            pass
+        n, upd, td = 0, None, None
+    return {"n": n, "updated_at": upd, "trade_date": td,
+            "horizon": analyst.FORECAST_HORIZON,
+            "notice": analyst.FORECAST_NOTICE}
+
+
+@app.get("/api/forecast_20d")
+def forecast_20d_api():
+    """한 달(20거래일) 뒤 예상가 전 종목 목록 — 검색·정렬·페이지네이션.
+
+    q: 종목명·코드·초성 검색 / sort: ret_desc|ret_asc|score_desc|price_desc
+    (+ prob_desc·change_desc·name) / page(1부터) · limit(기본 60, 최대 300)
+    """
+    conn = db()
+    if conn is None:
+        return jsonify(error="db_missing",
+                       message="분석 DB가 없습니다. build_db.py를 실행해 주세요."), 503
+    try:
+        q = (request.args.get("q") or "").strip()
+        sort = (request.args.get("sort") or "ret_desc").strip().lower()
+        try:
+            page = max(1, int(request.args.get("page") or 1))
+        except ValueError:
+            page = 1
+        try:
+            limit = max(1, min(int(request.args.get("limit") or 60), 300))
+        except ValueError:
+            limit = 60
+        orders = {
+            "ret_desc": "COALESCE(pred_20d_ret, -999) DESC, score DESC",
+            "ret_asc": "COALESCE(pred_20d_ret, 999) ASC, score DESC",
+            "score_desc": "score DESC, COALESCE(pred_20d_ret, -999) DESC",
+            "price_desc": "price DESC, score DESC",
+            "prob_desc": "prob_d20 DESC, COALESCE(pred_20d_ret, -999) DESC",
+            "change_desc": "change_pct DESC, COALESCE(pred_20d_ret, -999) DESC",
+            "name": "name ASC, code ASC",
+        }
+        order = orders.get(sort) or orders["ret_desc"]
+        if sort not in orders:
+            sort = "ret_desc"
+        where, params = "", []
+        if q:
+            like = "%" + q + "%"
+            where = (" WHERE (name LIKE ? OR code LIKE ? OR code IN "
+                     "(SELECT code FROM all_stocks WHERE choseong LIKE ?))")
+            params = [like, q.upper() + "%", q.replace(" ", "") + "%"]
+        try:
+            build_db.ensure_forecast_table(conn)
+            total = conn.execute(
+                "SELECT COUNT(*) FROM forecast_20d" + where, params).fetchone()[0]
+            rows = conn.execute(
+                "SELECT code,name,market,price,change_pct,score,prob_d20,ret_d20,"
+                "pred_20d_price,pred_20d_low,pred_20d_high,band_pct,trade_date "
+                "FROM forecast_20d" + where + " ORDER BY " + order +
+                " LIMIT ? OFFSET ?", params + [limit, (page - 1) * limit]).fetchall()
+        except sqlite3.Error:
+            rows, total = [], 0
+        items = []
+        for r in rows:
+            items.append({
+                "code": r[0], "name": r[1], "market": r[2],
+                "price": r[3], "chg": r[4], "score": r[5],
+                "prob20": r[6], "ret20": r[7], "pred20": r[8],
+                "lo20": r[9], "hi20": r[10], "band": r[11], "date": r[12],
+            })
+        meta = _forecast_meta(conn)
+        used = (page - 1) * limit + len(items)
+        return jsonify(items=items, total=int(total), page=page, limit=limit,
+                       more=used < int(total), sort=sort, q=q,
+                       meta=meta, model=_forecast_model_info(conn),
+                       notice=analyst.FORECAST_NOTICE,
+                       horizon=analyst.FORECAST_HORIZON)
+    finally:
+        conn.close()
 
 @app.get("/api/recs")
 def recs():
@@ -1873,7 +1986,7 @@ def _mlp_stale(a, model):
     if not model:
         return False
     m = (a or {}).get("mlp") or {}
-    if not m or any(m.get("prob_d%d" % h) is None for h in (1, 3, 5, 10)):
+    if not m or any(m.get("prob_d%d" % h) is None for h in (1, 3, 5, 10, 20)):
         return True
     if (model.get("cnn") or {}) and "cnn" not in m:
         return True
@@ -2005,7 +2118,9 @@ def stock(code):
                             a["mlp"] = fresh
                     a["mlp"] = dict(a.get("mlp") or {}, model=ml_model.public_info(model))
                 # 저장된 리포트만으로 단기·중장기 목표가와 새 ANALYST NOTE를 즉시 계산한다
-                a = _keep_jerry_note(a, analyst.compute_targets_and_note(a))
+                _fbars = [{"d": x[0], "o": x[1], "h": x[2], "l": x[3], "c": x[4], "v": x[5]}
+                          for x in day] if day else None
+                a = _keep_jerry_note(a, analyst.compute_targets_and_note(a, bars=_fbars))
                 return jsonify(report=a, bars=candles["day"], ma=mas["day"],
                                candles_day=candles["day"], candles_week=candles["week"],
                                candles_month=candles["month"], candles_year=candles["year"],
@@ -2018,8 +2133,10 @@ def stock(code):
         return jsonify(error="not_found",
                        message="해당 종목의 데이터를 가져오지 못했습니다."), 404
     a, day, week, month = live
-    a.update(analyst.compute_targets_and_note(a))         # 라이브 분석도 같은 규칙의 목표가·노트
     candles, mas = tf_payload(day, week, month)
+    _lbars = [{"d": x[0], "o": x[1], "h": x[2], "l": x[3], "c": x[4], "v": x[5]}
+              for x in candles["day"]] if candles.get("day") else None
+    a.update(analyst.compute_targets_and_note(a, bars=_lbars))   # 라이브 분석도 같은 규칙의 목표가·노트
     return jsonify(report=a, bars=candles["day"], ma=mas["day"],
                    candles_day=candles["day"], candles_week=candles["week"],
                    candles_month=candles["month"], candles_year=candles["year"],
