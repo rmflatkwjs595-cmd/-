@@ -127,17 +127,18 @@
   .ac li .codesrc{font-family:var(--mono); font-size:11px; color:var(--dim)}
   .ac .empty{padding:18px 10px; color:var(--muted); font-size:13px; text-align:center}
 
-  /* main tabs: pill row, one screen, no scrolling */
-  .tabs{display:grid; grid-template-columns:repeat(6,minmax(0,1fr)); gap:2px;
-        margin-top:10px}
-  .tab{height:36px; padding:0 2px; border-radius:12px; display:flex; align-items:center;
-       justify-content:center; min-width:0; overflow:hidden;
+  /* main tabs: horizontally scrollable pill row */
+  .tabs{display:flex; flex-wrap:nowrap; gap:2px; margin-top:10px;
+        overflow-x:auto; scrollbar-width:none; -webkit-overflow-scrolling:touch}
+  .tabs::-webkit-scrollbar{display:none}
+  .tab{flex:0 0 auto; height:36px; padding:0 10px; border-radius:12px; display:flex;
+       align-items:center; justify-content:center; white-space:nowrap;
        font-size:12.5px; font-weight:700; color:var(--muted); letter-spacing:-.02em;
        transition:background .15s ease, color .15s ease}
   .tab .e{display:none}
-  .tab .x{white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:100%}
+  .tab .x{white-space:nowrap}
   .tab.on{background:var(--accent); color:#fff; box-shadow:0 3px 10px rgba(49,130,246,.28)}
-  @media (max-width:359px){ .tab{font-size:11.5px} }
+  @media (max-width:359px){ .tab{font-size:11.5px; padding:0 8px} }
 
   /* ---------------- market summary ---------------- */
   .mktwrap{margin:0 0 14px; border:1px solid var(--line); border-radius:var(--r);
@@ -945,8 +946,6 @@
   @keyframes sp{to{transform:rotate(360deg)}}
 
   /* ---------------- sector cards ---------------- */
-  .sec-intro{font-size:12.5px; color:var(--ink2); line-height:1.6; padding:0 2px 12px}
-  .sec-intro b{color:var(--accent)}
   .sector{border:1px solid var(--line); border-radius:var(--r); background:var(--card);
           box-shadow:var(--shadow); margin-bottom:12px; overflow:hidden}
   .sector.weak{border-style:dashed}
@@ -978,15 +977,18 @@
   .sc-mx .v{font-size:11.5px; font-weight:700; letter-spacing:-.04em; margin-top:2px;
             white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
             font-variant-numeric:tabular-nums}
-  .sc-reason{padding:11px 16px; font-size:11.5px; color:var(--ink2); line-height:1.55}
-  .leaders{display:flex; flex-wrap:wrap; gap:6px; padding:10px 16px 14px}
-  .ld{display:flex; align-items:center; gap:5px; border-radius:20px; padding:5px 10px 5px 6px;
-      background:var(--sunk); font-size:12px}
-  .ld .r{font-size:9.5px; color:var(--accent); font-weight:800; background:var(--card);
-         border-radius:4px; padding:1px 4px; line-height:1.5}
-  .ld .nm{font-weight:700; max-width:92px; overflow:hidden; text-overflow:ellipsis;
-          white-space:nowrap}
-  .ld .c{font-size:11px; font-weight:700; font-variant-numeric:tabular-nums}
+  .leaders{display:flex; flex-direction:column; gap:6px; padding:10px 16px 14px}
+  .ld{display:flex; align-items:center; gap:8px; width:100%; min-height:44px; border:0; border-radius:10px;
+      padding:0 12px 0 10px; background:var(--card2); font-size:12.5px; text-align:left;
+      font-family:inherit; color:var(--ink)}
+  .ld:active{background:var(--sunk)}
+  .ld .r{flex:0 0 auto; width:20px; height:20px; display:flex; align-items:center; justify-content:center;
+         font-size:10.5px; color:var(--accent); font-weight:800; background:var(--card);
+         border-radius:6px; line-height:1}
+  .ld .nm{flex:1 1 auto; min-width:0; font-weight:700; overflow:hidden; text-overflow:ellipsis;
+          white-space:nowrap; letter-spacing:-.02em}
+  .ld .c{flex:0 0 auto; margin-left:auto; font-size:12.5px; font-weight:800; text-align:right;
+         font-variant-numeric:tabular-nums}
   .more{display:flex; align-items:center; justify-content:center; gap:5px; width:100%;
         padding:13px; font-size:12.5px; font-weight:700; color:var(--accent);
         border-top:1px solid var(--line2); background:none}
@@ -1095,7 +1097,7 @@
     .search .box{height:46px}
     .tabs{grid-area:tabs; max-width:700px; width:100%; margin:0 auto; justify-self:center;
           padding-bottom:4px}
-    .tab{height:40px; font-size:13.5px}
+    .tab{height:40px; font-size:13.5px; flex:1 0 auto}
     .tab .e{display:inline; font-size:14px; margin-right:4px; line-height:1}
     .tab{flex-direction:row; gap:4px}
     .tab.on .e{filter:none}
@@ -1131,7 +1133,6 @@
     .tk-counts b{font-size:19px}
     .tk-row{padding:14px 18px}
     .stab td:first-child{max-width:280px}
-    .ld .nm{max-width:150px}
     .tl{padding-left:0; display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:16px}
     .tl:before{display:none}
     .slot{margin-bottom:0; display:flex; flex-direction:column; min-width:0}
@@ -1180,8 +1181,6 @@
   }
 
   /* ---------------- 1개월 예상가 ---------------- */
-  .tabs{grid-template-columns:repeat(7,minmax(0,1fr))}
-  .tab .x.two{white-space:normal; line-height:1.1; font-size:10.5px; text-align:center}
   .fc-top{display:flex; gap:8px; margin-bottom:10px}
   .fc-box{flex:1 1 auto; min-width:0; display:flex; align-items:center; gap:8px; height:42px; padding:0 12px; border:1px solid var(--line); border-radius:12px; background:var(--card); box-shadow:var(--shadow-sm); color:var(--muted)}
   .fc-box input{flex:1 1 auto; min-width:0; border:0; outline:0; background:transparent; color:var(--ink); font-size:13.5px; font-family:inherit}
@@ -1219,16 +1218,15 @@
   .c-foot .mtf.f20.up{color:var(--up); background:var(--up-bg)}
   .c-foot .mtf.f20.down{color:var(--down); background:var(--sunk)}
   .c-foot .mtf.f20 .won{font-size:9.5px; margin-left:1px; font-weight:700}
-  .f20g{display:grid; grid-template-columns:minmax(0,.95fr) minmax(0,1.3fr) minmax(0,.95fr); gap:8px; padding:2px 16px 10px}
-  .f20c{border-radius:var(--r3); background:var(--card2); padding:9px 10px; min-width:0}
+  .f20g{display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; padding:2px 16px 10px}
+  .f20c{border-radius:var(--r3); background:var(--card2); padding:9px 10px 10px; min-width:0}
+  .f20c.wide{grid-column:1 / -1}
   .f20c .k{font-size:10.5px; color:var(--muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis}
   .f20c .v{font-size:15px; font-weight:800; margin-top:3px; letter-spacing:-.04em; font-variant-numeric:tabular-nums; white-space:nowrap; overflow:hidden; text-overflow:ellipsis}
-  .f20c .v.sm{font-size:10.8px; white-space:normal; line-height:1.3; letter-spacing:-.045em; overflow:visible}
   .f20c .s{font-size:10.5px; color:var(--muted); margin-top:2px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis}
   .f20g .f20c .v .won{font-size:10px; font-weight:700; margin-left:1px}
-  .f20n{font-size:11px; color:var(--muted); padding:0 16px 12px; line-height:1.5}
-  .p-hd h3 small{font-size:11px; font-weight:600; color:var(--muted); margin-left:3px}
-  @media (max-width:359px){ .tab .x.two{font-size:9.5px} .fc-c.rng{flex-direction:column; gap:2px} .fc-c.rng b{text-align:left} }
+  .p-hd h3 small{font-size:11px; font-weight:600; color:var(--muted); margin-left:3px; white-space:nowrap}
+  @media (max-width:359px){ .p-hd.f20h h3{white-space:normal; overflow:visible; text-overflow:clip; line-height:1.3} .f20g{gap:6px; padding:2px 12px 10px} .f20c{padding:8px 9px 9px} .fc-c.rng{flex-direction:column; gap:2px} .fc-c.rng b{text-align:left} }
 </style>
   <meta name="theme-color" content="#f4f6f9">
   <meta name="apple-mobile-web-app-capable" content="yes">
@@ -1261,7 +1259,7 @@
       <button class="tab" data-tab="intraday"><span class="x">장중</span></button>
       <button class="tab" data-tab="style"><span class="x">기법별</span></button>
       <button class="tab" data-tab="review"><span class="x">복기</span></button>
-      <button class="tab" data-tab="forecast"><span class="x two">1개월<br>예상가</span></button>
+      <button class="tab" data-tab="forecast"><span class="x">1개월 예상가</span></button>
       <button class="tab" data-tab="watch"><span class="x">관심</span></button>
     </nav>
   </div>
@@ -1617,7 +1615,6 @@
         mx("수급 5일",sgn(s.flow5)+n(s.flow5)+"억",cls(s.flow5))+
         mx("거래대금",sgn(s.value_growth)+Math.round(num(s.value_growth))+"%",cls(s.value_growth))+
       '</div>'+
-      '<div class="sc-reason">'+esc(s.reason)+'</div>'+
       '<div class="leaders">'+l.map(function(x,i){
         return '<button class="ld" data-open="'+esc(x.code)+'"><span class="r">'+(i+1)+'</span>'+
           '<span class="nm">'+esc(x.name)+'</span><span class="c '+cls(x.chg)+'">'+pct(x.chg)+'</span></button>';
@@ -1637,9 +1634,7 @@
       $("list").innerHTML='<div class="empty-box">섹터 데이터가 없습니다.<br>기준일 데이터를 다시 만들면 채워집니다.</div>';
       return;
     }
-    var html='<div class="sec-intro">기준일 종가·수급·거래대금·뉴스로 계산한 <b>다음 거래일 강세 예상 섹터</b>입니다. '+
-      '연관 업종을 묶은 실전 섹터라 로봇·제약·바이오처럼 같이 움직이는 종목을 한 번에 봅니다. '+
-      '섹터명을 누르면 그 섹터 종목 전체를 모아 보여 줍니다.</div>';
+    var html='';
     strong.forEach(function(x,i){ html+=sectorCard(x,i+1); });
     if(weak.length){
       html+='<div class="sec-h" style="margin:13px 0 8px"><h2>약세 · 자금유출 섹터</h2>'+
@@ -2214,12 +2209,12 @@
     if(f.price==null && a.pred_20d_price==null) return "";
     if(f.price==null){ f={price:a.pred_20d_price,ret:a.pred_20d_ret,low:a.pred_20d_low,high:a.pred_20d_high,prob:a.prob_d20,band_pct:null,base_price:a.price,notice:FC_NOTICE}; }
     var ret=isNum(f.ret)?Number(f.ret):null;
-    return '<div class="panel"><div class="p-hd"><span class="l">1M</span><h3>📅 한 달 뒤 예상가 <small>20거래일 · 참고용</small></h3>'+
+    return '<div class="panel"><div class="p-hd f20h"><span class="l">1M</span><h3>📅 한 달 뒤 예상가 <small>20거래일 · 참고용</small></h3>'+
       '<span class="r">'+(f.prob!=null?"상승확률 "+n(f.prob)+"%":"참고용")+'</span></div>'+
       '<div class="f20g">'+
         '<div class="f20c"><div class="k">예상가</div><div class="v '+cls(ret)+'">'+fcMoney(f.price)+'</div><div class="s '+cls(ret)+'">'+(ret==null?"-":sgn(ret)+fix(ret,2)+"%")+'</div></div>'+
-        '<div class="f20c"><div class="k">예상 범위</div><div class="v sm">'+(f.low==null?"-":fcMoney(f.low)+" ~ "+fcMoney(f.high))+'</div><div class="s">'+(f.band_pct!=null?"±"+fix(f.band_pct,1)+"% 변동성":"20일 변동성")+'</div></div>'+
-        '<div class="f20c"><div class="k">현재가</div><div class="v">'+fcMoney(f.base_price!=null?f.base_price:a.price)+'</div></div>'+
+        '<div class="f20c"><div class="k">현재가</div><div class="v">'+fcMoney(f.base_price!=null?f.base_price:a.price)+'</div><div class="s"></div></div>'+
+        '<div class="f20c wide"><div class="k">예상 범위</div><div class="v">'+(f.low==null?"-":fcMoney(f.low)+" ~ "+fcMoney(f.high))+'</div><div class="s">'+(f.band_pct!=null?"±"+fix(f.band_pct,1)+"% 변동성":"20일 변동성")+'</div></div>'+
       '</div></div>';
   }
 
