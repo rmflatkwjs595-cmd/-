@@ -1941,13 +1941,16 @@
     var uni=tkSrc()==="universe";
     var p=tkPack()||{};
     var srcBtn=function(k,x,n){ return '<button class="tk-s'+(tkSrc()===k?" on":"")+'" data-recsrc="'+k+'">'+x+' <b>'+num(n)+'</b></button>'; };
-    var mode='<div class="tk-src">'+srcBtn("live","추천(Top Pick)",s.live)+srcBtn("universe","전 종목",s.uni)+'</div>';
+    var mode='<div class="tk-src">'+srcBtn("live","추천(Top Pick)",s.live)+srcBtn("universe","전 종목 누적",s.uni)+'</div>';
     var total=num(p.n)||1, hit=num(p.hit), stop=num(p.stop), exp=num(p.exp), wait=num(p.wait);
     var win=isNum(p.win)?Math.round(num(p.win))+"%":"-";
     var seg=function(n,c){ return n? '<i class="'+c+'" style="width:'+(n/total*100).toFixed(1)+'%"></i>' : ""; };
+    var uniDays=num(p.days)||0;
+    var uniPer=num(p.perday)||(uniDays?Math.round(num(p.n)/uniDays):0);
     var sub=uni?
-      '전 종목 <b>'+num(p.n)+'</b>건 · 채점 <b>'+num(p.graded)+'</b>건 · 이길 때 <b>'+tkPct(p.aw)+'</b> · 질 때 <b>'+tkPct(p.al)+'</b><br>'+
-      '코스피·코스닥 전 상장종목을 일봉·거래량만으로 경량 분석한 성적입니다':
+      (uniDays? '전체 <b>'+uniDays+'일</b> 누적 <b>'+num(p.n)+'</b>건' : '전 종목 누적 <b>'+num(p.n)+'</b>건')+
+      (uniPer? '(일 ~'+num(uniPer)+'종목)':'')+' · 채점 <b>'+num(p.graded)+'</b>건<br>'+
+      '이길 때 <b>'+tkPct(p.aw)+'</b> · 질 때 <b>'+tkPct(p.al)+'</b> · 코스피·코스닥 전 상장종목을 일봉·거래량만으로 경량 분석한 누적 성적입니다':
       '이길 때 <b>'+tkPct(p.aw)+'</b> · 질 때 <b>'+tkPct(p.al)+'</b><br>'+
       '실전 <b>'+num(s.live)+'</b>건 · 과거 시뮬 <b>'+num(s.sim)+'</b>건 · '+
       '복기 <b>'+num(s.w)+'</b>배 가중';

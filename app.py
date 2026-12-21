@@ -701,6 +701,17 @@ def rec_stats(conn, recent=REC_RECENT):
     except sqlite3.Error:
         stage_groups = {}
 
+    # 전 종목 복기(universe)의 누적 일수·고유 종목 수 — '전 종목 13644'가 상장 종목 수가
+    # 아니라 일별 추천 누적 건수임을 화면에서 함께 보여 주기 위한 값
+    uni_days = uni_codes = 0
+    try:
+        row = conn.execute(
+            "SELECT COUNT(DISTINCT rec_date), COUNT(DISTINCT code) "
+            "FROM recommendation_history WHERE source='universe'").fetchone()
+        uni_days, uni_codes = int(row[0] or 0), int(row[1] or 0)
+    except sqlite3.Error:
+        pass
+
     def pack(key):
         cnt = groups.get(key) or {}
         aw, al = lvl.get(key) or (None, None)
@@ -748,6 +759,10 @@ def rec_stats(conn, recent=REC_RECENT):
         resolve, pending = [], []
     rows_pick = list(resolve) + list(pending)
     uni = pack("universe")
+    if uni_days:
+        uni["days"] = uni_days
+        uni["codes"] = uni_codes
+        uni["perday"] = int(round(uni["n"] / float(uni_days)))
     live = pack("live")
     sim = pack("sim")
     return {"n": top["n"], "hit": top["hit"], "stop": top["stop"], "exp": top["exp"],
