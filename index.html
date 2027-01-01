@@ -951,6 +951,23 @@
          font-size:10.5px; font-weight:700; color:var(--dim)}
   .ntg-s b{font-size:10.5px; font-weight:800}
   .ntgs.three{grid-template-columns:repeat(3,minmax(0,1fr))}
+  /* 상세 상단 '목표가 · 추천 복기' 통합 카드 — 현재 최신 목표가 / 추천 당시 3단계 복기 두 구역을 구분선으로 나눈다 */
+  .recuni{padding-bottom:8px}
+  .ru-h{display:flex; align-items:center; gap:6px; flex-wrap:wrap; padding:2px 16px 7px}
+  .ru-t{display:inline-flex; align-items:center; gap:5px; font-size:12.5px; font-weight:800;
+         color:var(--ink); letter-spacing:-.02em}
+  .ru-t i{font-style:normal; font-size:9.5px; font-weight:800; width:16px; height:16px; border-radius:50%;
+          display:inline-flex; align-items:center; justify-content:center; background:var(--accent-bg);
+          color:var(--accent); flex:0 0 auto}
+  .ru-s{font-size:10.5px; color:var(--dim); font-variant-numeric:tabular-nums}
+  .recuni .ntgs{padding:0 16px; margin:0 0 10px}
+  .ru-when{padding:0 16px 3px; font-size:11px; color:var(--muted); font-variant-numeric:tabular-nums}
+  .ru-when b{color:var(--ink); font-weight:800}
+  .ru-div{height:1px; background:var(--line2); margin:2px 16px 10px}
+  .recuni .stage3{padding:4px 16px 6px}
+  .recuni .tiny.ru-note{padding:4px 16px 6px}
+  .recuni .tk-hist{padding:0 16px}
+  .ru-cap{padding:7px 16px 2px; font-size:10.5px; font-weight:700; color:var(--dim)}
   @media (max-width:519px){
     .ntgs.three{grid-template-columns:repeat(2,minmax(0,1fr))}
     .ntgs.three .ntg:first-child{grid-column:1 / -1}
@@ -2712,36 +2729,67 @@
     }).join("");
   }
 
-  /* 상세 모달 — 이 종목의 추천이 3단계(1차 단타·2차 스윙·3차 중장기) 중 어디까지 갔는지 */
+  /* 상세 모달 — [현재 최신 목표가] 와 [추천 당시 3단계 복기] 를 한 카드 안에 구분해 담는다 */
   var STG_NAME={"day":"1차 단타","swing":"2차 스윙","long":"3차 중장기"};
 
-  function recStagePanel(a,dat){
+  function recWhenText(r){
+    /* 추천 기록 시각 — created_at(YYYY-MM-DD HH:MM)이 있으면 날짜+시각, 없으면 날짜만 */
+    var at=String(r.at||""), tm=(at.length>=16)? at.slice(11,16) : "";
+    var d=r.d||"";
+    return (d+(tm?" "+tm:""))+" 추천";
+  }
+
+  function recPriceText(r){
+    var v=isNum(r.rp)? r.rp : r.rec;
+    return isNum(v)? won(v)+CUR : "-";
+  }
+
+  function recUnifiedPanel(a,dat){
+    var dt=a.day_target, s=a.short_target, m=a.mid_target;
+    var hasNow=!!(dt||s||m);
     var h=(dat&&dat.rec_hist)||[];
-    if(!h.length) return "";
-    var r=h[0];
-    var cells=[["day","1차 단타",r.td,r.hd,r.dd],["swing","2차 스윙",r.ts,r.hs,r.ds],
-               ["long","3차 중장기",r.tl,r.hl,r.dl]];
-    var body=cells.map(function(c){
-      var on=!!c[3], lbl;
-      if(on) lbl="달성"+(isNum(c[4])? " · "+c[4]+"거래일":"");
-      else if(r.st==="wait") lbl="채점 중";
-      else lbl="미달성";
-      return '<div class="s3'+(c[0]==="long"?" long":"")+(on?" on":"")+'">'+
-        '<span class="k">'+c[1]+'</span><b>'+won(c[2])+'</b><i>'+lbl+'</i></div>';
-    }).join("");
-    var tag=TK_BADGE[r.st]||"진행";
-    var older=h.slice(1,4).map(function(x){
-      return '<div class="hi"><span class="d">'+esc(x.d)+'</span>'+
-        '<span class="n">'+esc("추천 "+won(x.rec))+'</span>'+tkStgHTML(x)+
-        (isNum(x.ret)?'<span class="tk-rt '+cls(x.ret)+'">'+tkPct(x.ret)+'</span>':"")+'</div>';
-    }).join("");
-    return '<div class="panel"><div class="p-hd"><span class="l">R</span><h3>AI 추천 3단계 복기</h3>'+
-      '<span class="r">'+esc(r.d)+' 추천 · <b class="tk-bd '+r.st+'">'+tag+'</b></span></div>'+
-      '<div class="stage3">'+body+'</div>'+
-      (r.note?'<div class="tiny" style="padding:6px 11px 8px">'+esc(r.note)+'</div>':'')+
-      (older?'<div class="tk-hist">'+older+'</div>':'')+
-      '<div class="tiny" style="padding:0 11px 9px">1차는 추천 다음 거래일, 2차는 카드의 목표가(보수적 스윙) 기준 20거래일, '+
-      '3차는 Top Pick 기준 60거래일까지 터치 여부로 채점합니다. 목표가·손절가는 추천 당시 값입니다.</div></div>';
+    var r=h.length? h[0] : null;
+    if(!hasNow && !r) return "";
+    var bars=(dat&&dat.bars)||[];
+    var lb=bars.length? bars[bars.length-1] : null;
+    var nowD=lb? String(lb[0]).slice(5).replace("-","/") : "";
+    var nowBasis=(nowD? nowD+" 마감가 ":"")+(isNum(a.price)? won(a.price)+CUR : "-")+" 기준";
+    var out='<div class="panel recuni"><div class="p-hd"><span class="l">R</span><h3>목표가 · 추천 복기</h3>'+
+      '<span class="r">최신 목표가와 추천 당시 기록</span></div>';
+    if(hasNow){
+      out+='<div class="ru-sec"><div class="ru-h"><span class="ru-t"><i>1</i>현재 최신 목표가</span>'+
+        '<span class="ru-s">'+esc(nowBasis)+'</span></div>'+
+        '<div class="ntgs'+(dt&&s&&m?" three":"")+'">'+tgtBadgeHTML(dt)+tgtBadgeHTML(s)+tgtBadgeHTML(m)+'</div></div>';
+    }
+    if(hasNow&&r) out+='<div class="ru-div"></div>';
+    if(r){
+      var cells=[["day","1차 단타",r.td,r.hd,r.dd],["swing","2차 스윙",r.ts,r.hs,r.ds],
+                 ["long","3차 중장기",r.tl,r.hl,r.dl]];
+      var body=cells.map(function(c){
+        var on=!!c[3], lbl;
+        if(on) lbl="달성"+(isNum(c[4])? " · "+c[4]+"거래일":"");
+        else if(r.st==="wait") lbl="채점 중";
+        else lbl="미달성";
+        return '<div class="s3'+(c[0]==="long"?" long":"")+(on?" on":"")+'">'+
+          '<span class="k">'+c[1]+'</span><b>'+won(c[2])+'</b><i>'+lbl+'</i></div>';
+      }).join("");
+      var tag=TK_BADGE[r.st]||"진행";
+      var older=h.slice(1,4).map(function(x){
+        return '<div class="hi"><span class="d">'+esc(x.d)+'</span>'+
+          '<span class="n">'+esc("추천 "+won(x.rec))+'</span>'+tkStgHTML(x)+
+          (isNum(x.ret)?'<span class="tk-rt '+cls(x.ret)+'">'+tkPct(x.ret)+'</span>':"")+'</div>';
+      }).join("");
+      out+='<div class="ru-sec"><div class="ru-h"><span class="ru-t"><i>2</i>추천 당시 3단계 복기</span>'+
+        '<b class="tk-bd '+r.st+'" style="margin-left:auto">'+tag+'</b></div>'+
+        '<div class="ru-when">'+esc(recWhenText(r))+' · 기준가 <b>'+esc(recPriceText(r))+'</b></div>'+
+        '<div class="stage3">'+body+'</div>'+
+        (r.note?'<div class="tiny ru-note">'+esc(r.note)+'</div>':'')+
+        (older?'<div class="ru-cap">최근 추천 이력</div><div class="tk-hist">'+older+'</div>':'')+
+        '<div class="tiny ru-note">1차는 추천 다음 거래일, 2차는 카드의 목표가(보수적 스윙) 기준 20거래일, '+
+        '3차는 Top Pick 기준 60거래일까지 터치 여부로 채점합니다. 목표가·손절가는 추천 당시 값입니다.</div></div>';
+    }
+    out+='</div>';
+    return out;
   }
 
   function renderSheet(dat){
@@ -2771,7 +2819,7 @@
     out+=brSheetPanel(a);
     out+=plan4HTML(a,sc);
     out+=forecastHTML(a);
-    out+=recStagePanel(a,dat);
+    out+=recUnifiedPanel(a,dat);
     out+=setupStripHTML(a);
     out+=pillsHTML(a);
     out+=actionsHTML(a);
@@ -3046,14 +3094,15 @@
     '</div>';
   }
   function noteHTML(a){
-    var dt=a.day_target, s=a.short_target, m=a.mid_target, rs=a.rise||{};
-    if(!a.comment && !dt && !s && !m && !rs.rise_window) return "";
+    /* 목표가 뱃지(당일 단타·스윙·중장기)는 상세 상단의 '목표가 · 추천 복기' 카드로 옮겼다 — 여기에는 상승 시점·정량 재무·종합 의견만 */
+    var rs=a.rise||{};
+    var ps=(a.note_paras&&a.note_paras.length)?a.note_paras:(a.comment?[a.comment]:[]);
+    var hasQ=!!(a.quant&&(a.quant.chips||[]).length);
+    if(!ps.length && !rs.rise_window && !hasQ) return "";
     var out='<div class="pb note"><div class="who">ANALYST NOTE</div>';
     if(rs.rise_window) out+='<div class="rise-note"><span class="rk">🧭 제리 예상 상승 시점</span><b>'+
       esc(rs.rise_window)+'</b>'+(rs.rise_reason?'<span>'+esc(rs.rise_reason)+'</span>':'')+'</div>';
-    if(dt||s||m) out+='<div class="ntgs'+(dt&&s&&m?" three":"")+'">'+
-      tgtBadgeHTML(dt)+tgtBadgeHTML(s)+tgtBadgeHTML(m)+'</div>';
-    if(a.quant&&(a.quant.chips||[]).length){
+    if(hasQ){
       out+='<div class="qsum"><span class="qk">📊 정량 재무</span>'+
         a.quant.chips.map(function(c){
           return '<span class="qchip '+esc(c.t||"n")+'"><b>'+esc(c.l)+'</b>'+esc(c.v)+
@@ -3061,7 +3110,6 @@
         }).join("")+
         (a.quant.fy?'<span class="qfy">'+esc(a.quant.fy)+' 실적</span>':'')+'</div>';
     }
-    var ps=(a.note_paras&&a.note_paras.length)?a.note_paras:(a.comment?[a.comment]:[]);
     out+=ps.map(function(t){ return '<p>'+esc(t)+'</p>'; }).join("");
     out+='</div>';
     return out;

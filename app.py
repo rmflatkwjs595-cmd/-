@@ -2201,15 +2201,17 @@ def _rec_hist(conn, code, limit=6):
             "SELECT rec_date,status,source,rec_price,stop_price,target_day,target_swing,"
             "target_long,hit_day,hit_swing,hit_long,hit_stage,days_day,days_swing,"
             "days_long,stop_date,hold_days,max_ret,min_ret,final_ret,review_note,"
-            "resolved_day_date,resolved_swing_date,resolved_long_date "
-            "FROM recommendation_history WHERE code=? ORDER BY rec_date DESC LIMIT ?",
+            "resolved_day_date,resolved_swing_date,resolved_long_date,created_at "
+            "FROM recommendation_history WHERE code=? ORDER BY rec_date DESC, id DESC LIMIT ?",
             (code, limit)).fetchall()
     except sqlite3.Error:
         return []
     out = []
     for r in rows:
         out.append({
-            "d": (r["rec_date"] or "")[5:], "st": REC_TAG.get(r["status"] or "pending", "wait"),
+            "d": (r["rec_date"] or "")[5:], "rd": r["rec_date"] or "",
+            "at": r["created_at"] or "", "rp": r["rec_price"],
+            "st": REC_TAG.get(r["status"] or "pending", "wait"),
             "src": r["source"] or "live", "rec": r["rec_price"], "sl": r["stop_price"],
             "td": r["target_day"], "ts": r["target_swing"], "tl": r["target_long"],
             "hd": int(r["hit_day"] or 0), "hs": int(r["hit_swing"] or 0),
