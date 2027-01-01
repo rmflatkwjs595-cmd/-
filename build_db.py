@@ -198,6 +198,7 @@ REC_TOP = 15          # 그날 기록하는 Top Pick 수
 REC_MAX = 20          # 65점 이상이면 최대 이만큼까지 기록
 REC_MIN_SCORE = 65
 REC_HORIZON = 20      # 1·2차 채점 기간(거래일)
+REC_DEDUP_DAYS = 5    # 단기 중복 추천 제한 — 직전 live 채택일로부터 이 거래일 안에는 같은 종목을 새로 기록하지 않는다
 LONG_HORIZON = 60     # 3차 중장기(3~6개월) 목표 추적 기간 — Top Pick(live)만 이어서 본다
 STAGE_V1_KEY = "stage_v1_done"   # 3단계 채점 1회성 마이그레이션 표시
 SIM_OFFSETS = (20, 15, 10, 5)   # 과거 시뮬 추천일 — 기준일로부터 거래일 오프셋
@@ -1409,25 +1410,77 @@ def _rescore_existing_stages(conn, log=None):
     return n
 
 
+def trading_dates(conn):
+    """거래일 달력(오름차순) — 지수 일봉과 종목 일봉의 날짜를 합친다."""
+    ds = set()
+    for tbl in ("index_bars", "bars"):
+        try:
+            for (d,) in conn.execute("SELECT DISTINCT date FROM %s" % tbl):
+                if d:
+                    ds.add(str(d)[:10])
+        except sqlite3.Error:
+            pass
+    return sorted(ds)
+
+
+def recent_live_codes(conn, trade_date, days=REC_DEDUP_DAYS):
+    """trade_date 이전 days 거래일 안에 이미 live로 채택된 종목 코드 집합.
+
+    같은 종목이 5거래일 안에 반복 추천돼 추천 이력이 한 종목으로 쏠리지 않게
+    막는 단기 중복 제한의 기준이다. 같은 날(rec_date == trade_date) 기존 행은
+    (rec_date, code) 유니크 키라 INSERT OR IGNORE가 거르므로 여기서 막지 않는다
+    — 같은 날 재스캔은 같은 종목을 그대로 다시 고르게 둔다.
+    """
+    if not trade_date:
+        return set()
+    td = str(trade_date)[:10]
+    try:
+        recs = conn.execute(
+            "SELECT DISTINCT rec_date, code FROM recommendation_history "
+            "WHERE source='live' AND rec_date<?", (td,)).fetchall()
+    except sqlite3.Error:
+        return set()
+    if not recs:
+        return set()
+    cal = set(trading_dates(conn))
+    cal.update(str(r[0])[:10] for r in recs if r[0])
+    order = sorted(cal)
+    pos = {d: i for i, d in enumerate(order)}
+    ti = pos[td] if td in pos else len(order)
+    blocked = set()
+    for d, code in recs:
+        if ti - pos[str(d)[:10]] <= days:
+            blocked.add(code)
+    return blocked
+
+
 def record_recommendations(conn, trade_date=None, log=print):
     """그날의 Top Pick(종합 상위 15 + 65점 이상)을 'pending'으로 기록한다.
 
     (rec_date, code) 유니크 키라 같은 날 다시 스캔해도 처음 기록이 유지된다.
+    단기 중복 추천 제한 — 같은 종목이 직전 live 채택일로부터 REC_DEDUP_DAYS(5)
+    거래일 안에 이미 있으면 새 행을 쌓지 않고, 그만큼 다음 순위 종목으로 채운다.
     3단 목표가(1차 당일 단타 · 2차 스윙 · 3차 중장기)를 함께 남겨 이후 단계별로 채점한다.
     """
     cur = conn.cursor()
     trade_date = trade_date or _trade_date(conn)
     if not trade_date:
         return 0
+    blocked = recent_live_codes(conn, trade_date)
     rows = cur.execute("SELECT code,score,json FROM analysis "
                        "ORDER BY score DESC").fetchall()
     now, seen, picks = _now(), set(), []
+    skipped = []
     for code, score, raw in rows:
         if len(picks) >= REC_MAX:
             break
         if len(picks) >= REC_TOP and (score or 0) < REC_MIN_SCORE:
             break
         if code in seen:
+            continue
+        if code in blocked:
+            seen.add(code)
+            skipped.append(code)
             continue
         try:
             a = json.loads(raw)
@@ -1466,8 +1519,9 @@ def record_recommendations(conn, trade_date=None, log=print):
         n += cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
     conn.commit()
     if log:
-        log("    추천 이력 기록: 기준일 %s · Top Pick %d종목(신규 %d)" % (
-            trade_date, len(picks), n))
+        log("    추천 이력 기록: 기준일 %s · Top Pick %d종목(신규 %d%s)" % (
+            trade_date, len(picks), n,
+            " · 5거래일 중복 제외 %d종목" % len(skipped) if skipped else ""))
     return n
 
 

@@ -572,6 +572,7 @@ def mlp_summary(conn):
 # --------------------------------------------------- 추천 이력 · 복기 트래커
 REC_RECENT = 10            # /api/load에 싣는 최근 추천·채점 건수(64KB 유지)
 REC_TAG = {"hit_target": "hit", "hit_stop": "stop", "expired": "exp", "pending": "wait"}
+REC_UNIQUE_DAYS = 5        # 유니크 승률 — 같은 종목이 직전 채택일로부터 이 거래일 안에 다시 나온 행 제외
 
 
 def _rec_short_note(status, days, stage=None, hit_day=0):
@@ -654,6 +655,75 @@ def _rec_pack(cnt, win, loss, stages=None):
             "stages": _stage_pack(stages)}
 
 
+def _trading_dates(conn):
+    """거래일 달력(오름차순) — 지수 일봉, 없으면 종목 일봉 날짜."""
+    for tbl in ("index_bars", "bars"):
+        try:
+            ds = sorted({str(r[0])[:10] for r in conn.execute(
+                "SELECT DISTINCT date FROM %s WHERE date IS NOT NULL" % tbl) if r[0]})
+        except sqlite3.Error:
+            ds = []
+        if ds:
+            return ds
+    return []
+
+
+def unique_live_pack(conn, days=REC_UNIQUE_DAYS):
+    """source='live'의 5거래일 중복 제외 '유니크' 집계.
+
+    rec_date 오름차순으로 훑어 같은 종목이 직전 채택일로부터 days 거래일 안에
+    다시 나온 행은 뺀다(종목마다 먼저 채택한 행만 남긴다). 기존 이력 행은
+    지우지 않고 이 집계에서만 제외한다.
+    """
+    try:
+        rows = conn.execute(
+            "SELECT rec_date,code,status,rec_price,target_price,stop_price,"
+            "hit_day,hit_swing,hit_long,hold_days "
+            "FROM recommendation_history WHERE source='live' "
+            "ORDER BY rec_date, id").fetchall()
+    except sqlite3.Error:
+        return None
+    if not rows:
+        return None
+    cal = set(_trading_dates(conn))
+    cal.update(str(r["rec_date"])[:10] for r in rows if r["rec_date"])
+    pos = {d: i for i, d in enumerate(sorted(cal))}
+    last, keep = {}, []
+    for r in rows:
+        i = pos.get(str(r["rec_date"])[:10])
+        if i is None:
+            continue
+        c = r["code"]
+        if c in last and i - last[c] <= days:
+            continue
+        last[c] = i
+        keep.append(r)
+    cnt = {"hit": 0, "stop": 0, "exp": 0, "wait": 0}
+    stg = {"den": 0, "day": 0, "swing": 0, "long": 0}
+    win = [0.0, 0]
+    loss = [0.0, 0]
+    for r in keep:
+        status = r["status"] or "pending"
+        cnt[REC_TAG.get(status, "wait")] += 1
+        if status != "pending" or (r["hold_days"] or 0) > 0:
+            stg["den"] += 1
+        stg["day"] += int(r["hit_day"] or 0)
+        stg["swing"] += int(r["hit_swing"] or 0)
+        stg["long"] += int(r["hit_long"] or 0)
+        rp = r["rec_price"] or 0
+        if rp > 0 and r["target_price"] and status == "hit_target":
+            win[0] += (r["target_price"] * 1.0 / rp - 1) * 100
+            win[1] += 1
+        if rp > 0 and r["stop_price"] and status == "hit_stop":
+            loss[0] += (r["stop_price"] * 1.0 / rp - 1) * 100
+            loss[1] += 1
+    pack = _rec_pack(cnt, (win[0] / win[1]) if win[1] else None,
+                     (loss[0] / loss[1]) if loss[1] else None, stg)
+    pack["days"] = days
+    pack["dropped"] = len(rows) - len(keep)
+    return pack
+
+
 def rec_stats(conn, recent=REC_RECENT):
     """추천 이력 요약 — 전체/진행중/목표/손절/만료 건수, 승률, 최근 10건.
 
@@ -665,6 +735,7 @@ def rec_stats(conn, recent=REC_RECENT):
         return None
     empty = {"n": 0, "hit": 0, "stop": 0, "exp": 0, "wait": 0, "graded": 0,
              "win": None, "live": 0, "sim": 0, "uni": 0, "w": ml_model.REPLAY_WEIGHT,
+             "mon": 0, "day": {"date": None, "d": "", "hit": 0, "stop": 0},
              "recent": [], "src": {}}
     try:
         by = conn.execute("SELECT source,status,COUNT(*) FROM recommendation_history "
@@ -712,10 +783,49 @@ def rec_stats(conn, recent=REC_RECENT):
     except sqlite3.Error:
         pass
 
+    # 모니터링(진행중 pending) 고유 종목 수 — 누적 건수 대신 화면 메인 숫자로 쓴다
+    mon = {}
+    try:
+        for src, c in conn.execute(
+                "SELECT source, COUNT(DISTINCT code) FROM recommendation_history "
+                "WHERE status='pending' GROUP BY source").fetchall():
+            mon[src or "live"] = int(c or 0)
+    except sqlite3.Error:
+        mon = {}
+
+    # 그날(최신 resolved_date) 확정 적중·손절 — 날마다 바뀐다
+    day = {}
+    try:
+        latest = {}
+        for src, d in conn.execute(
+                "SELECT source, MAX(resolved_date) FROM recommendation_history "
+                "WHERE resolved_date IS NOT NULL AND resolved_date<>'' "
+                "GROUP BY source").fetchall():
+            if d:
+                latest[src or "live"] = str(d)[:10]
+        for src, d in latest.items():
+            r = conn.execute(
+                "SELECT SUM(CASE WHEN status='hit_target' THEN 1 ELSE 0 END), "
+                "SUM(CASE WHEN status='hit_stop' THEN 1 ELSE 0 END) "
+                "FROM recommendation_history WHERE source=? AND resolved_date=?",
+                (src, d)).fetchone()
+            day[src] = {"date": d, "d": d[5:].replace("-", "/"),
+                        "hit": int((r[0] if r else 0) or 0),
+                        "stop": int((r[1] if r else 0) or 0)}
+    except sqlite3.Error:
+        day = {}
+
     def pack(key):
         cnt = groups.get(key) or {}
         aw, al = lvl.get(key) or (None, None)
-        return _rec_pack(cnt, aw, al, stage_groups.get(key))
+        out = _rec_pack(cnt, aw, al, stage_groups.get(key))
+        out["mon"] = mon.get(key, 0)
+        out["day"] = day.get(key) or {"date": None, "d": "", "hit": 0, "stop": 0}
+        if key == "live":
+            uq = unique_live_pack(conn)
+            if uq:
+                out["uniq"] = uq
+        return out
 
     pick = [k for k in ("live", "sim") if k in groups]          # 기존 화면(추천·시뮬) 묶음
     merged = {"hit": 0, "stop": 0, "exp": 0, "wait": 0}
@@ -739,6 +849,21 @@ def rec_stats(conn, recent=REC_RECENT):
             merged_stage[f] += (stage_groups.get(k) or {}).get(f, 0)
     top = _rec_pack(merged, _wavg("live", "hit", 0), _wavg("live", "stop", 1),
                     merged_stage)
+    # 합산 묶음(live+sim)의 모니터링 고유 종목 수와 최신 기준일 당일 적중·손절
+    try:
+        row = conn.execute(
+            "SELECT COUNT(DISTINCT code) FROM recommendation_history "
+            "WHERE status='pending' AND source IN ('live','sim')").fetchone()
+        merged_mon = int((row[0] if row else 0) or 0)
+    except sqlite3.Error:
+        merged_mon = 0
+    merged_day = {"date": None, "d": "", "hit": 0, "stop": 0}
+    pdays = [day.get(k) for k in pick if day.get(k) and day[k].get("date")]
+    if pdays:
+        md = max(x["date"] for x in pdays)
+        merged_day = {"date": md, "d": md[5:].replace("-", "/"),
+                      "hit": sum(x["hit"] for x in pdays if x["date"] == md),
+                      "stop": sum(x["stop"] for x in pdays if x["date"] == md)}
     # 채점된 결과를 먼저, 남는 자리는 가장 최근(오늘) 추천으로 채운다 — Top Pick 화면 기준
     try:
         resolve = conn.execute(
@@ -769,6 +894,7 @@ def rec_stats(conn, recent=REC_RECENT):
             "wait": top["wait"], "graded": top["graded"], "win": top["win"],
             "aw": top["aw"], "al": top["al"],
             "stages": top["stages"],
+            "mon": merged_mon, "day": merged_day,
             "live": live["n"], "sim": sim["n"], "uni": uni["n"],
             "w": ml_model.REPLAY_WEIGHT,
             "recent": [_rec_row(r) for r in rows_pick[:recent]],
@@ -1844,10 +1970,12 @@ def recs():
         return jsonify(error="db_missing",
                        message="분석 DB가 없습니다. build_db.py를 실행해 주세요."), 503
     src = (request.args.get("src") or "live").lower()
+    st = (request.args.get("st") or "").lower()
+    # 응답이 192KB를 넘지 않게 목록 수를 제한한다 — 넘으면 미니앱 백엔드가 응답을 버린다
     try:
-        limit = int(request.args.get("limit") or (400 if src == "universe" else 500))
+        limit = int(request.args.get("limit") or (260 if src == "universe" else 300))
     except ValueError:
-        limit = 500 if src != "universe" else 400
+        limit = 300 if src != "universe" else 260
     limit = max(20, min(limit, 3000))
     cols = ("rec_date,code,name,status,source,rec_price,buy_low,buy_high,"
             "target_price,stop_price,score,mlp_prob,resolved_date,hold_days,"
@@ -1857,10 +1985,18 @@ def recs():
             "days_day,days_swing,days_long,cause_tags,cause_summary")
     try:
         if src == "universe":
-            rows = conn.execute(
-                "SELECT " + cols + " FROM recommendation_history WHERE source='universe' "
-                "ORDER BY status='pending', rec_date DESC, score DESC LIMIT ?",
-                (limit,)).fetchall()
+            if st == "wait":
+                # 모니터링 중인 전 종목 — 진행중(pending)만 최신 추천 순으로
+                rows = conn.execute(
+                    "SELECT " + cols + " FROM recommendation_history "
+                    "WHERE source='universe' AND status='pending' "
+                    "ORDER BY rec_date DESC, score DESC LIMIT ?",
+                    (limit,)).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT " + cols + " FROM recommendation_history WHERE source='universe' "
+                    "ORDER BY status='pending', rec_date DESC, score DESC LIMIT ?",
+                    (limit,)).fetchall()
         else:
             rows = conn.execute(
                 "SELECT " + cols + " FROM recommendation_history WHERE source<>'universe' "

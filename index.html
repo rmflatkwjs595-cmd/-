@@ -379,8 +379,10 @@
   .tk-counts div{min-width:0; text-align:center}
   .tk-counts b{display:block; font-size:17px; font-weight:800; letter-spacing:-.04em;
                line-height:1.2; font-variant-numeric:tabular-nums}
-  .tk-counts span{display:block; font-size:10.5px; color:var(--muted); white-space:nowrap;
-                  overflow:hidden; text-overflow:ellipsis; margin-bottom:2px}
+  .tk-counts span{display:block; font-size:10.5px; color:var(--muted); line-height:1.2;
+                  margin-bottom:2px; word-wrap:break-word}
+  .tk-counts small{display:block; font-size:9px; font-weight:700; color:var(--dim); letter-spacing:0;
+                   line-height:1.15; margin-top:1px}
   .tk-bar{display:flex; height:6px; background:var(--sunk); margin:0 16px 12px;
           border-radius:4px; overflow:hidden}
   .tk-bar i{display:block; height:100%}
@@ -431,10 +433,10 @@
   .tk-s.on{background:var(--card); color:var(--ink); box-shadow:var(--shadow-sm)}
   .tk-s b{font-weight:800; font-variant-numeric:tabular-nums; color:var(--dim)}
   .tk-s.on b{color:var(--ink2)}
-  .tk-t{height:32px; border-radius:9px; font-size:11.5px; font-weight:700;
+  .tk-t{height:32px; border-radius:9px; font-size:11px; font-weight:700;
         color:var(--muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
-        padding:0 2px; font-family:inherit; display:flex; align-items:center;
-        justify-content:center; gap:3px; min-width:0}
+        padding:0 1px; font-family:inherit; display:flex; align-items:center;
+        justify-content:center; gap:2px; min-width:0; letter-spacing:-.03em}
   .tk-t b{font-weight:800; font-variant-numeric:tabular-nums}
   .tk-t.on{background:var(--card); color:var(--ink); box-shadow:var(--shadow-sm)}
   .tk-list{border-top:1px solid var(--line2)}
@@ -1355,7 +1357,7 @@
     tab:"top", style:"all", sub:"mtf", gopen:false,
     load:D, watch:{}, uniq:0, sector:null,
     tf:"day", series:null, sc:null, openPrice:null, openCode:null, dat:null,
-    tk:"all", tkStage:"", tkLimit:3, tkOpen:true, recs:null, recsFail:false, recSrc:"live", recsUni:null,
+    tk:"all", tkStage:"", tkLimit:3, tkOpen:true, recs:null, recsFail:false, recSrc:"live", recsUni:null, recsUniWait:null, recsUniWaitFail:false,
     liveCards:{}, watchTry:{}, fc:null
   };
 
@@ -1833,23 +1835,28 @@
 
   /* ---------------- 추천 적중·복기 트래커 ---------------- */
   var TK_BADGE={hit:"목표",stop:"손절",exp:"만료",wait:"진행"};
-  var TK_TABS=[{k:"all",x:"전체"},{k:"hit",x:"🎯 적중"},{k:"stop",x:"🛑 손절"},{k:"wait",x:"⏳ 진행중"}];
+  var TK_TABS=[{k:"all",x:"전체"},{k:"hit",x:"🎯 적중"},{k:"stop",x:"🛑 손절"},{k:"wait",x:"모니터링"}];
 
   function tkStats(){ return (state.load&&state.load.rec_stats)||null; }
 
-  /* 복기 화면 기준 — live: 발굴한 Top Pick(과거 시뮬 포함), universe: 코스피·코스닥 전 종목 */
+  /* 복기 화면 기준 — live: 발굴한 Top Pick(live), universe: 코스피·코스닥 전 종목 */
   function tkSrc(){ return state.recSrc||"live"; }
 
   function tkPack(){
     var s=tkStats()||{};
-    if(tkSrc()==="universe"){
-      return (s.src&&s.src.universe)||{n:0,hit:0,stop:0,exp:0,wait:0,graded:0,win:null,aw:null,al:null};
-    }
-    return s;
+    var src=(s&&s.src)||{};
+    var blank={n:0,hit:0,stop:0,exp:0,wait:0,graded:0,win:null,aw:null,al:null,
+               mon:0,day:{d:"",hit:0,stop:0}};
+    if(tkSrc()==="universe") return src.universe||blank;
+    return src.live||blank;
   }
 
   function tkRows(){
-    if(tkSrc()==="universe") return (state.recsUni&&state.recsUni.items)||[];
+    if(tkSrc()==="universe"){
+      /* 모니터링(진행중)만 따로 받아 온 목록을 쓴다 */
+      if(state.tk==="wait") return (state.recsUniWait&&state.recsUniWait.items)||[];
+      return (state.recsUni&&state.recsUni.items)||[];
+    }
     var s=tkStats()||{};
     if(state.recs&&state.recs.items&&state.recs.items.length) return state.recs.items.slice();
     return (s.recent||[]).slice();
@@ -1858,6 +1865,11 @@
   function tkFiltered(){
     var rows=tkRows();
     if(state.tk!=="all") rows=rows.filter(function(r){ return r.st===state.tk; });
+    if(state.tk==="wait"){
+      /* 진행중 목록은 종목당 가장 최근 추천 한 줄만 — 모니터링 중인 종목 수와 맞춘다 */
+      var seen={};
+      rows=rows.filter(function(r){ if(seen[r.code]) return false; seen[r.code]=1; return true; });
+    }
     if(state.tkStage) rows=rows.filter(function(r){
       return state.tkStage==="long"? !!r.hl : state.tkStage==="swing"? !!r.hs : !!r.hd; });
     return rows;
@@ -1940,28 +1952,37 @@
     }
     var uni=tkSrc()==="universe";
     var p=tkPack()||{};
-    var srcBtn=function(k,x,n){ return '<button class="tk-s'+(tkSrc()===k?" on":"")+'" data-recsrc="'+k+'">'+x+' <b>'+num(n)+'</b></button>'; };
-    var mode='<div class="tk-src">'+srcBtn("live","추천(Top Pick)",s.live)+srcBtn("universe","전 종목 누적",s.uni)+'</div>';
+    var srcs=(s&&s.src)||{};
+    var monLive=num((srcs.live||{}).mon), monUni=num((srcs.universe||{}).mon);
+    var srcBtn=function(k,x,cnt){ return '<button class="tk-s'+(tkSrc()===k?" on":"")+'" data-recsrc="'+k+'">'+x+' <b>'+cnt+'</b></button>'; };
+    /* 누적 건수 대신 지금 모니터링 중인 고유 종목 수를 메인 숫자로 보여 준다 */
+    var mode='<div class="tk-src">'+srcBtn("live","추천(Top Pick)",n(monLive))+srcBtn("universe","전 종목",n(monUni))+'</div>';
     var total=num(p.n)||1, hit=num(p.hit), stop=num(p.stop), exp=num(p.exp), wait=num(p.wait);
     var win=isNum(p.win)?Math.round(num(p.win))+"%":"-";
     var seg=function(n,c){ return n? '<i class="'+c+'" style="width:'+(n/total*100).toFixed(1)+'%"></i>' : ""; };
-    var uniDays=num(p.days)||0;
-    var uniPer=num(p.perday)||(uniDays?Math.round(num(p.n)/uniDays):0);
+    var day=p.day||{}, dayD=day.d||"";
+    var dayHit=num(day.hit), dayStop=num(day.stop), mon=num(p.mon);
+    var win1=function(x,g){ x=num(x); g=num(g); return (isNum(x)&&isNum(g)&&g>0)? (x*100/g).toFixed(1)+"%" : "-"; };
+    var lv=srcs.live||{}, uq=lv.uniq||null;
     var sub=uni?
-      (uniDays? '전체 <b>'+uniDays+'일</b> 누적 <b>'+num(p.n)+'</b>건' : '전 종목 누적 <b>'+num(p.n)+'</b>건')+
-      (uniPer? '(일 ~'+num(uniPer)+'종목)':'')+' · 채점 <b>'+num(p.graded)+'</b>건<br>'+
-      '이길 때 <b>'+tkPct(p.aw)+'</b> · 질 때 <b>'+tkPct(p.al)+'</b> · 코스피·코스닥 전 상장종목을 일봉·거래량만으로 경량 분석한 누적 성적입니다':
+      (dayD? '<b>'+dayD+'</b> 기준 · ':'')+
+      '누적 승률 <b>'+win1(p.hit,p.graded)+'</b> (적중 '+n(p.hit)+'·손절 '+n(p.stop)+'·채점 '+n(p.graded)+') · '+
       '이길 때 <b>'+tkPct(p.aw)+'</b> · 질 때 <b>'+tkPct(p.al)+'</b><br>'+
-      '실전 <b>'+num(s.live)+'</b>건 · 과거 시뮬 <b>'+num(s.sim)+'</b>건 · '+
-      '복기 <b>'+num(s.w)+'</b>배 가중';
+      '모니터링 <b>'+n(mon)+'</b>종목 · 코스피·코스닥 전 상장종목을 일봉·거래량만으로 경량 분석한 누적 성적입니다':
+      (dayD? '<b>'+dayD+'</b> 기준 · ':'')+
+      '누적 승률 <b>'+win1(lv.hit,lv.graded)+'</b> (적중 '+n(lv.hit)+'·손절 '+n(lv.stop)+'·진행중 '+n(lv.wait)+') · '+
+      '이길 때 <b>'+tkPct(lv.aw)+'</b> · 질 때 <b>'+tkPct(lv.al)+'</b>'+
+      (uq? '<br>5거래일 중복 제외 유니크 승률 <b>'+win1(uq.hit,uq.graded)+'</b> (적중 '+n(uq.hit)+'·손절 '+n(uq.stop)+'·진행중 '+n(uq.wait)+' · 중복 '+n(uq.dropped)+'건 제외)':'')+
+      '<br>모니터링 <b>'+n(mon)+'</b>종목 · 실전 <b>'+n(lv.n)+'</b>건 · '+
+      '과거 시뮬 <b>'+n(s.sim)+'</b>건 별도 · 복기 <b>'+num(s.w)+'</b>배 가중';
     var html=head+mode+
       '<div class="tk-kpi">'+
-        '<div class="big"><span class="k">적중률</span><b>'+win+'</b></div>'+
+        '<div class="big"><span class="k">누적 적중률</span><b>'+win+'</b></div>'+
         '<div class="tk-counts">'+
-          '<div><span>적중</span><b class="up">'+hit+'</b></div>'+
-          '<div><span>손절</span><b class="down">'+stop+'</b></div>'+
-          '<div><span>만료</span><b>'+exp+'</b></div>'+
-          '<div><span>진행중</span><b>'+wait+'</b></div>'+
+          '<div><span>적중'+(dayD?'<small>'+dayD+' 기준</small>':'')+'</span><b class="up">'+n(dayHit)+'</b></div>'+
+          '<div><span>손절'+(dayD?'<small>'+dayD+' 기준</small>':'')+'</span><b class="down">'+n(dayStop)+'</b></div>'+
+          '<div><span>만료</span><b>'+n(exp)+'</b></div>'+
+          '<div><span>모니터링</span><b>'+n(mon)+'</b></div>'+
         '</div>'+
       '</div>'+
       '<div class="tk-bar">'+seg(hit,"hit")+seg(stop,"stop")+seg(exp,"exp")+seg(wait,"wait")+'</div>'+
@@ -1969,14 +1990,17 @@
       '<div class="tk-sub">'+sub+'</div>';
     if(!(full||state.tkOpen)) return html;
     html+='<div class="tk-tabs">'+TK_TABS.map(function(t){
-      var c=t.k==="all"?total:num(p[t.k]);
-      return '<button class="tk-t'+(state.tk===t.k?" on":"")+'" data-tk="'+t.k+'">'+t.x+' <b>'+c+'</b></button>';
+      return '<button class="tk-t'+(state.tk===t.k?" on":"")+'" data-tk="'+t.k+'">'+t.x+'</button>';
     }).join("")+'</div>';
     var rows=tkFiltered();
     if(!rows.length){
-      html+='<div class="tk-none">'+(!uni&&state.recs?"해당 상태의 추천이 아직 없습니다.":
+      var uniWaitLoading=uni&&state.tk==="wait"&&!state.recsUniWait&&!state.recsUniWaitFail;
+      var uniWaitEmpty=uni&&state.tk==="wait"&&(state.recsUniWait||state.recsUniWaitFail);
+      html+='<div class="tk-none">'+(uniWaitLoading?"모니터링 중인 종목을 불러오는 중입니다…":
+        (uniWaitEmpty?"모니터링 중인 전 종목 종목이 없습니다.":
+        (!uni&&state.recs?"해당 상태의 추천이 아직 없습니다.":
         (uni?(state.recsUni?"해당 상태의 전 종목 복기가 아직 없습니다.":"전 종목 복기를 불러오는 중입니다…"):
-          "최근 10건만 먼저 보여 주고 있습니다."))+'</div>';
+          "최근 10건만 먼저 보여 주고 있습니다."))))+'</div>';
     }else{
       var shown=rows.slice(0,state.tkLimit);
       html+='<div class="tk-list">'+shown.map(tkRowHTML).join("")+'</div>';
@@ -1987,6 +2011,8 @@
     html+='<div class="tk-foot">배지 수익률은 목표가·손절가를 터치한 가격 기준(추천 당시 종가 대비), 만료는 20거래일 종료 종가 기준입니다. '+
       '목표가는 3단계로 채점합니다 — 1차 단타는 추천 다음 거래일, 2차 스윙은 20거래일, 3차 중장기는 Top Pick 기준 60거래일까지 터치 여부. '+
       '적중률은 기존과 같이 2차 스윙 목표 달성 기준이고, 위의 1·2·3차 숫자는 단계별로 따로 센 것입니다. '+
+      '적중·손절 타일은 최신 기준일에 확정된 건만 세고, 모니터링은 지금 채점 중인 고유 종목 수입니다. '+
+      '누적 승률은 처음부터의 전체 건수, 유니크 승률은 같은 종목이 직전 채택일로부터 5거래일 안에 다시 추천된 행을 뺀 값입니다(앞으로는 5거래일 안 같은 종목을 추천 이력에 새로 쌓지 않습니다). '+
       '목표가는 매수구간 대비 최소 +4.5%로 짧아 적중률이 높게 보일 수 있으니 이길 때·질 때 평균 수익률을 함께 보세요. '+
       '과거 시뮬은 그 시점 가격·거래량만 재현했고, 3단계 배포 전 기록의 1·3차 목표는 추천가 기준 추정치입니다.'+
       (uni?' 전 종목은 펀더멘털·수급·재료를 뺀 경량 분석이라 Top Pick 성적과 직접 비교하기보다 시장 전체의 흐름을 보는 참고치로 쓰세요.':'')+'</div>';
@@ -2000,6 +2026,10 @@
   function repaintTracker(){
     var box=$("tkbox"); if(!box) return;
     box.innerHTML=trackerBody(state.tab==="review");
+    if(state.tab==="review"){
+      var pk=tkPack()||{}, cEl=$("sec-c");
+      if(cEl) cEl.textContent=num(pk.mon)?n(num(pk.mon))+"종목":"-";
+    }
   }
 
   function loadRecs(){
@@ -2010,13 +2040,22 @@
     }).catch(function(){ state.recsFail=true; });
   }
 
-  /* 전 종목 복기 목록 — 누를 때 한 번만 받아 온다(2,000건 넘는 목록이라 기본 탭에서 안 받는다) */
+  /* 192KB 응답 한도 때문에 목록은 상위 N건만 받는다 (전부 받으려면 too_large) */
   function loadRecsUni(){
     if(state.recsUni||state.recsUniFail) return;
-    fetch("api/recs?src=universe&limit=600").then(function(r){ return r.json(); }).then(function(d){
+    fetch("api/recs?src=universe&limit=260").then(function(r){ return r.json(); }).then(function(d){
       if(d&&d.items){ state.recsUni=d; repaintTracker(); }
       else { state.recsUniFail=true; }
     }).catch(function(){ state.recsUniFail=true; });
+  }
+
+  /* 전 종목 모니터링(진행중) 목록 — 그 탭을 고를 때만 한 번 받는다 */
+  function loadRecsUniWait(){
+    if(state.recsUniWait||state.recsUniWaitFail) return;
+    fetch("api/recs?src=universe&st=wait&limit=300").then(function(r){ return r.json(); }).then(function(d){
+      if(d&&d.items){ state.recsUniWait=d; repaintTracker(); }
+      else { state.recsUniWaitFail=true; }
+    }).catch(function(){ state.recsUniWaitFail=true; });
   }
 
   /* ---------------- 🎯 매수가 도달 TOP 10 ---------------- */
@@ -2277,9 +2316,9 @@
       $("sec-title").textContent="AI 추천 복기";
       $("sec-desc").textContent="목표가·손절가 도달을 자동 채점";
       el.innerHTML=trackerHTML(true);
-      $("sec-c").textContent=num(rs.n)?num(rs.n)+"건":"-";
+      $("sec-c").textContent=num(rs.mon)?n(num(rs.mon))+"종목":"-";
       loadRecs();
-      if(tkSrc()==="universe") loadRecsUni();
+      if(tkSrc()==="universe"){ loadRecsUni(); if(state.tk==="wait") loadRecsUniWait(); }
       return;
     }
     if(state.tab==="watch"){
@@ -2385,6 +2424,7 @@
     if(fcm){ fcLoad(false); return; }
     var tk=e.target.closest("[data-tk]");
     if(tk){ state.tk=tk.getAttribute("data-tk")||"all"; state.tkStage=""; state.tkLimit=3;
+      if(state.recSrc==="universe" && state.tk==="wait") loadRecsUniWait();
       repaintTracker(); return; }
     var rs=e.target.closest("[data-recsrc]");
     if(rs){ state.recSrc=rs.getAttribute("data-recsrc")||"live"; state.tk="all"; state.tkStage="";
