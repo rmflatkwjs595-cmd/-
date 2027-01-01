@@ -100,9 +100,12 @@
         font-size:11px; color:var(--dim); letter-spacing:0; white-space:nowrap}
   .asof b{font-size:11.5px; color:var(--muted); font-weight:700; font-variant-numeric:tabular-nums}
   .asof span{font-size:10.5px; color:var(--dim); font-variant-numeric:tabular-nums}
-  @media (max-width:429px){
-    .asof span#cnt{display:none}
-    .asof span:first-child{display:none}
+  /* 좁은 화면에서는 기준일·갱신 시각을 제목 아래 두 번째 줄로 내려 제목이 잘리지 않게 한다 */
+  @media (max-width:719px){
+    .brand{height:auto; min-height:28px; flex-wrap:wrap; row-gap:1px}
+    .brand h1{order:1; flex:1 1 auto}
+    .brand .themebtn{order:2}
+    .brand .asof{order:3; flex:0 0 100%; margin-left:0; line-height:1.3}
   }
   @media (max-width:379px){
     .brand h1{font-size:16px}
@@ -390,8 +393,15 @@
   .tk-bar .stop{background:var(--down)}
   .tk-bar .exp{background:var(--dim)}
   .tk-bar .wait{background:var(--gold-line)}
-  .tk-sub{padding:0 16px 12px; font-size:11.5px; color:var(--ink2); line-height:1.55}
-  .tk-sub b{color:var(--ink); font-weight:800; font-variant-numeric:tabular-nums}
+  /* 복기 요약 2줄 칩 — 기준일·모니터링 수는 위 타일에 있어 중복으로 넣지 않는다 */
+  .tk-chips{display:flex; flex-direction:column; gap:5px; padding:0 16px 12px}
+  .tk-chiprow{display:flex; flex-wrap:wrap; gap:5px}
+  .tk-chip{display:inline-flex; align-items:baseline; gap:3px; padding:4px 9px; border-radius:999px;
+           background:var(--sunk); border:1px solid var(--line); font-size:11px; font-weight:600;
+           color:var(--ink2); line-height:1.3; white-space:nowrap; font-variant-numeric:tabular-nums}
+  .tk-chip b{color:var(--ink); font-weight:800}
+  .tk-chip .up{color:var(--up)} .tk-chip .down{color:var(--down)}
+  .tk-stage-cap{padding:0 16px 5px; font-size:10px; font-weight:800; color:var(--dim); letter-spacing:.02em}
   /* 3단계(1차 단타·2차 스윙·3차 중장기) 달성 */
   .tk-stage{display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:6px; padding:0 16px 12px}
   .tk-stage button{display:flex; flex-direction:column; gap:2px; align-items:flex-start;
@@ -413,7 +423,11 @@
   .stage3 .s3.on{border-color:var(--up); background:var(--up-bg)}
   .stage3 .s3.long.on{border-color:var(--accent); background:var(--accent-bg)}
   .stage3 .k{font-size:10.5px; color:var(--muted); white-space:nowrap}
-  .stage3 b{display:block; font-size:14.5px; font-weight:800; letter-spacing:-.03em; margin-top:2px}
+  .stage3 .v{display:flex; align-items:baseline; gap:4px; flex-wrap:wrap; margin-top:2px}
+  .stage3 b{display:inline; font-size:14px; font-weight:800; letter-spacing:-.03em}
+  .stage3 .p{font-style:normal; font-size:10.5px; font-weight:800; letter-spacing:-.02em;
+    font-variant-numeric:tabular-nums; white-space:nowrap}
+  .stage3 .p.up{color:var(--up)} .stage3 .p.down{color:var(--down)} .stage3 .p.flat{color:var(--dim)}
   .stage3 i{display:block; font-size:10px; font-style:normal; color:var(--dim); margin-top:1px;
     white-space:nowrap; overflow:hidden; text-overflow:ellipsis}
   .stage3 .s3.on i{color:var(--ink2)}
@@ -1212,7 +1226,7 @@
     .rise-b,.rise-note{margin-left:20px; margin-right:20px}
     .tiny{padding-left:20px; padding-right:20px}
     .mcell{padding:14px 18px}
-    .tk-kpi,.tk-sub,.tk-tabs{padding-left:20px; padding-right:20px; margin-left:0; margin-right:0}
+    .tk-kpi,.tk-chips,.tk-tabs{padding-left:20px; padding-right:20px; margin-left:0; margin-right:0}
     /* review list uses the width on tablets and desktops */
     .tk-kpi{gap:22px}
     .tk-list{display:grid; grid-template-columns:repeat(2,minmax(0,1fr))}
@@ -1220,7 +1234,7 @@
     .tk-list .tk-row:nth-child(2n){border-right:0}
     .tk-tabs{padding:3px; max-width:560px}
     .tk-kpi{padding:8px 20px 16px}
-    .tk-sub{padding:0 20px 14px}
+    .tk-chips{padding:0 20px 14px}
     .tk-bar{margin:0 20px 14px}
     .tk-row{padding:14px 20px}
     .tk-foot{padding:14px 20px 16px}
@@ -1951,7 +1965,7 @@
     var st=(p&&p.stages)||{};
     var cells=[["day","1차 단타",st.day,st.pday],["swing","2차 스윙",st.swing,st.pswing],
                ["long","3차 중장기",st.long,st.plong]];
-    return '<div class="tk-stage">'+cells.map(function(c){
+    return '<div class="tk-stage-cap">누적 단계 달성</div><div class="tk-stage">'+cells.map(function(c){
       return '<button class="'+(state.tkStage===c[0]?"on":"")+'" data-tkstage="'+c[0]+'">'+
         '<span class="k">'+c[1]+'</span>'+
         '<span class="v"><b>'+num(c[2])+'건</b><i>'+(isNum(c[3])?"("+num(c[3])+"%)":"")+'</i></span>'+
@@ -1981,17 +1995,27 @@
     var dayHit=num(day.hit), dayStop=num(day.stop), mon=num(p.mon);
     var win1=function(x,g){ x=num(x); g=num(g); return (isNum(x)&&isNum(g)&&g>0)? (x*100/g).toFixed(1)+"%" : "-"; };
     var lv=srcs.live||{}, uq=lv.uniq||null;
+    var chip=function(x){ return '<span class="tk-chip">'+x+'</span>'; };
+    var avgChip=function(a,b){ return chip('평균 <span class="'+cls(a)+'">'+tkPct(a)+'</span> / <span class="'+cls(b)+'">'+tkPct(b)+'</span>'); };
+    /* 기준일·모니터링 수는 위 타일에 이미 있어 빼고, 승률·평균 수익률만 2줄 칩으로 압축한다 */
     var sub=uni?
-      (dayD? '<b>'+dayD+'</b> 기준 · ':'')+
-      '누적 승률 <b>'+win1(p.hit,p.graded)+'</b> (적중 '+n(p.hit)+'·손절 '+n(p.stop)+'·채점 '+n(p.graded)+') · '+
-      '이길 때 <b>'+tkPct(p.aw)+'</b> · 질 때 <b>'+tkPct(p.al)+'</b><br>'+
-      '모니터링 <b>'+n(mon)+'</b>종목 · 코스피·코스닥 전 상장종목을 일봉·거래량만으로 경량 분석한 누적 성적입니다':
-      (dayD? '<b>'+dayD+'</b> 기준 · ':'')+
-      '누적 승률 <b>'+win1(lv.hit,lv.graded)+'</b> (적중 '+n(lv.hit)+'·손절 '+n(lv.stop)+'·진행중 '+n(lv.wait)+') · '+
-      '이길 때 <b>'+tkPct(lv.aw)+'</b> · 질 때 <b>'+tkPct(lv.al)+'</b>'+
-      (uq? '<br>5거래일 중복 제외 유니크 승률 <b>'+win1(uq.hit,uq.graded)+'</b> (적중 '+n(uq.hit)+'·손절 '+n(uq.stop)+'·진행중 '+n(uq.wait)+' · 중복 '+n(uq.dropped)+'건 제외)':'')+
-      '<br>모니터링 <b>'+n(mon)+'</b>종목 · 실전 <b>'+n(lv.n)+'</b>건 · '+
-      '과거 시뮬 <b>'+n(s.sim)+'</b>건 별도 · 복기 <b>'+num(s.w)+'</b>배 가중';
+      '<div class="tk-chips">'+
+        '<div class="tk-chiprow">'+
+          chip('누적 승률 <b>'+win1(p.hit,p.graded)+'</b> ('+n(p.hit)+'/'+n(p.stop)+')')+
+        '</div>'+
+        '<div class="tk-chiprow">'+avgChip(p.aw,p.al)+
+          chip('경량 분석 <b>'+n(num(p.days))+'일</b> · 일평균 <b>'+n(num(p.perday))+'종목</b>')+
+        '</div>'+
+      '</div>':
+      '<div class="tk-chips">'+
+        '<div class="tk-chiprow">'+
+          chip('누적 승률 <b>'+win1(lv.hit,lv.graded)+'</b> ('+n(lv.hit)+'/'+n(lv.stop)+')')+
+          (uq? chip('5일 유니크 <b>'+win1(uq.hit,uq.graded)+'</b> ('+n(uq.hit)+'/'+n(uq.stop)+')'):'')+
+        '</div>'+
+        '<div class="tk-chiprow">'+avgChip(lv.aw,lv.al)+
+          chip('실전 <b>'+n(lv.n)+'건</b> · 시뮬 <b>'+n(s.sim)+'건</b> 별도')+
+        '</div>'+
+      '</div>';
     var html=head+mode+
       '<div class="tk-kpi">'+
         '<div class="big"><span class="k">누적 적중률</span><b>'+win+'</b></div>'+
@@ -2004,7 +2028,7 @@
       '</div>'+
       '<div class="tk-bar">'+seg(hit,"hit")+seg(stop,"stop")+seg(exp,"exp")+seg(wait,"wait")+'</div>'+
       stageTiles(p)+
-      '<div class="tk-sub">'+sub+'</div>';
+      sub;
     if(!(full||state.tkOpen)) return html;
     html+='<div class="tk-tabs">'+TK_TABS.map(function(t){
       return '<button class="tk-t'+(state.tk===t.k?" on":"")+'" data-tk="'+t.k+'">'+t.x+'</button>';
@@ -2744,6 +2768,17 @@
     return isNum(v)? won(v)+CUR : "-";
   }
 
+  /* 추천 직후(채점 전) 상태 한 마디 — 장중 추천이면 장 마감 후, 장 마감 뒤 추천이면 다음 거래일에 첫 채점 */
+  function recFirstNote(r){
+    var at=String(r.at||""), hm=(at.length>=16)? at.slice(11,16) : "";
+    var mins=hm? (+hm.slice(0,2)*60 + +hm.slice(3,5)) : -1;
+    if(mins>=0){
+      if(CUR==="원"){ if(mins>=15*60+30) return "다음 거래일 첫 채점 예정"; }
+      else if(mins>=6*60+30 && mins<23*60+30) return "다음 거래일 첫 채점 예정";
+    }
+    return "장 마감 후 첫 채점 예정";
+  }
+
   function recUnifiedPanel(a,dat){
     var dt=a.day_target, s=a.short_target, m=a.mid_target;
     var hasNow=!!(dt||s||m);
@@ -2763,6 +2798,7 @@
     }
     if(hasNow&&r) out+='<div class="ru-div"></div>';
     if(r){
+      var rpBase=isNum(r.rp)? num(r.rp) : num(r.rec);
       var cells=[["day","1차 단타",r.td,r.hd,r.dd],["swing","2차 스윙",r.ts,r.hs,r.ds],
                  ["long","3차 중장기",r.tl,r.hl,r.dl]];
       var body=cells.map(function(c){
@@ -2770,10 +2806,24 @@
         if(on) lbl="달성"+(isNum(c[4])? " · "+c[4]+"거래일":"");
         else if(r.st==="wait") lbl="채점 중";
         else lbl="미달성";
+        /* 위 ① 최신 목표가의 +% 와 한눈에 비교하도록 추천 기준가(rp) 대비 수익률을 같이 보여 준다 */
+        var pctRp=(rpBase>0&&isNum(c[2])&&num(c[2])>0)? (num(c[2])/rpBase-1)*100 : null;
         return '<div class="s3'+(c[0]==="long"?" long":"")+(on?" on":"")+'">'+
-          '<span class="k">'+c[1]+'</span><b>'+won(c[2])+'</b><i>'+lbl+'</i></div>';
+          '<span class="k">'+c[1]+'</span>'+
+          '<span class="v"><b>'+won(c[2])+'</b><em class="p '+cls(pctRp)+'">'+tkPct(pctRp)+'</em></span>'+
+          '<i>'+lbl+'</i></div>';
       }).join("");
       var tag=TK_BADGE[r.st]||"진행";
+      /* 추천 당시 메모 — 타일 숫자를 그대로 복붙한 문구는 상태 한 마디로 압축한다 */
+      var rn=String(r.note||"");
+      if(r.st==="wait"){
+        if(rn.indexOf("오늘 추천으로")===0) rn=recFirstNote(r);
+        else {
+          rn="채점 진행 중";
+          if(isNum(r.mx)) rn+=" · 최고 "+tkPct(r.mx);
+          if(isNum(r.mn)) rn+=" · 최저 "+tkPct(r.mn);
+        }
+      }
       var older=h.slice(1,4).map(function(x){
         return '<div class="hi"><span class="d">'+esc(x.d)+'</span>'+
           '<span class="n">'+esc("추천 "+won(x.rec))+'</span>'+tkStgHTML(x)+
@@ -2783,10 +2833,9 @@
         '<b class="tk-bd '+r.st+'" style="margin-left:auto">'+tag+'</b></div>'+
         '<div class="ru-when">'+esc(recWhenText(r))+' · 기준가 <b>'+esc(recPriceText(r))+'</b></div>'+
         '<div class="stage3">'+body+'</div>'+
-        (r.note?'<div class="tiny ru-note">'+esc(r.note)+'</div>':'')+
+        (rn?'<div class="tiny ru-note">'+esc(rn)+'</div>':'')+
         (older?'<div class="ru-cap">최근 추천 이력</div><div class="tk-hist">'+older+'</div>':'')+
-        '<div class="tiny ru-note">1차는 추천 다음 거래일, 2차는 카드의 목표가(보수적 스윙) 기준 20거래일, '+
-        '3차는 Top Pick 기준 60거래일까지 터치 여부로 채점합니다. 목표가·손절가는 추천 당시 값입니다.</div></div>';
+        '<div class="tiny ru-note">채점 기준: 1차 익일 · 2차 20거래일 · 3차 60거래일 터치 (당시 값 고정)</div></div>';
     }
     out+='</div>';
     return out;
